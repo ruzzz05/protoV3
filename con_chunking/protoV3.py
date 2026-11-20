@@ -1,0 +1,1266 @@
+import asyncio
+import csv
+from datetime import datetime
+import gzip
+import json
+import logging
+import os
+import re
+import sys
+import tarfile
+import time
+import urllib.request
+from typing import Any, Dict, List, Optional
+
+import arxiv
+from pydantic import BaseModel, Field
+from pydantic_ai import Agent
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.openai import OpenAIProvider
+
+# Configuración del bucle de eventos para evitar fallos de cierre en Windows
+if sys.platform == "win32":
+    asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+
+# ==============================================================================
+# CONFIGURACIÓN DEL SISTEMA DE LOGS
+# ==============================================================================
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    handlers=[
+        logging.FileHandler("process_rag_v3.log", encoding="utf-8"),
+        logging.StreamHandler(),  # Muestra los logs por consola
+    ],
+)
+logger = logging.getLogger(__name__)
+
+# Configuración de directorio de salida
+output_dir = "./arxiv_output1"
+os.makedirs(output_dir, exist_ok=True)
+
+# Diccionario de Categorías Principales de arXiv
+CATEGORIES = {
+    "ALL": "",
+    "Physics": "physics",
+    "Mathematics": "math",
+    "Quantitative Biology": "q-bio",
+    "Computer Science": "cs",
+    "Quantitative Finance": "q-fin",
+    "Statistics": "stat",
+    "Electrical Engineering and Systems Science": "eess",
+    "Economics": "econ",
+}
+
+# CONTEXTO DE INVESTIGACIÓN
+RESEARCH_CONTEXT = """
+Topic of the review: decoding algorithms for CONVOLUTIONAL CODES over (a) finite fields and (b) rings Z/n (for example Z4 or Z_m), on the ERASURE channel (symbols are lost, their positions are known) and on the ERROR channel (symbols are modified).
+
+Relevant (is_relevant = True) if the article studies decoding (decoders, Viterbi, trellis decoding, erasure recovery, error-correcting capability tied to decoding) of convolutional codes over finite fields or over rings Z/n, or the adaptation of such decoders from fields to rings. When in doubt, answer True.
+
+Not relevant (is_relevant = False) if it only constructs codes without any decoding, deals only with block codes, mentions convolutional codes only in passing, or is unrelated (for example convolutional neural networks).
+"""
+
+
+
+# Modelo Pydantic para estructurar la respuesta del LLM
+class PaperEvaluation(BaseModel):
+    is_relevant: bool = Field(
+        description="True if the article is relevant to the research context, False otherwise."
+    )
+    reasoning: str = Field(
+        description="Brief justification of why the article is or is not relevant."
+    )
+
+
+# Configuración de Pydantic AI y modelo OpenAIChatModel
+provider = OpenAIProvider(
+    base_url="http://localhost:1234/v1", api_key="lm-studio"
+)
+model = OpenAIChatModel("nvidia/nemotron-3-nano-4b", provider=provider)
+agent = Agent(model=model, output_type=PaperEvaluation)
+
+
+@agent.system_prompt
+def set_evaluator_prompt() -> str:
+    return (
+        "You are an expert scientific evaluator. Your task is to strictly and objectively analyze the title and abstract of an article "
+        "and determine whether it fits the provided research context, providing the reason for your decision."
+    )
+
+
+# ==============================================================================
+# MÉTODOS DE PROCESAMIENTO Y CHUNKING SEMÁNTICO DE LATEX (V3)
+#
+# Mejoras respecto a V2:
+#   - Segmentación por pila \begin{x}...\end{x}: un entorno completo = 1 chunk,
+#     aunque contenga líneas en blanco o entornos anidados.
+#   - Lee \newtheorem / \declaretheorem del preámbulo para resolver alias
+#     (thm, lem, defn, rem...) y numeración (compartida / por sección).
+#   - `type` + `subtype` (p. ej. math_result/lemma, equation/align).
+#   - Campos nuevos: numbered, title, labels, refs, cites, proves, proved_by, part.
+#   - Elimina comentarios %, resuelve \input/\include, \appendix, bibitems,
+#     ecuaciones display \[ \] y $$ $$, y trocea chunks demasiado largos.
+# ==============================================================================
+MAX_CHUNK_CHARS = 4000
+
+# alias habituales -> tipo canónico (se usan si el preámbulo no los redefine)
+DEFAULT_THEOREM_ALIASES = {
+    "theorem": "theorem", "thm": "theorem", "theo": "theorem",
+    "lemma": "lemma", "lem": "lemma", "lemm": "lemma",
+    "proposition": "proposition", "prop": "proposition", "propo": "proposition",
+    "corollary": "corollary", "cor": "corollary", "coro": "corollary",
+    "definition": "definition", "def": "definition", "defn": "definition",
+    "defi": "definition", "dfn": "definition",
+    "remark": "remark", "rem": "remark", "rmk": "remark",
+    "example": "example", "ex": "example", "exa": "example", "exmp": "example",
+    "conjecture": "conjecture", "conj": "conjecture",
+    "claim": "claim", "notation": "notation", "assumption": "assumption",
+    "hypothesis": "hypothesis", "observation": "observation", "fact": "fact",
+    "problem": "problem", "question": "question", "axiom": "axiom",
+    "exercise": "exercise", "property": "property", "condition": "condition",
+    "principle": "principle",
+}
+_KIND_KEYWORDS = sorted(set(DEFAULT_THEOREM_ALIASES.values()))
+
+_MATH_DISPLAY_ENVS = (
+    "equation", "align", "alignat", "gather", "multline", "eqnarray",
+    "flalign", "displaymath",
+)
+_STATIC_ENV_TYPES: Dict[str, tuple] = {}
+for _e in _MATH_DISPLAY_ENVS:
+    _STATIC_ENV_TYPES[_e] = ("equation", _e)
+for _e in ("itemize", "enumerate", "description"):
+    _STATIC_ENV_TYPES[_e] = ("list", _e)
+for _e in ("lstlisting", "verbatim", "Verbatim", "minted"):
+    _STATIC_ENV_TYPES[_e] = ("code", _e)
+for _e in ("algorithm", "algorithmic", "algorithm2e"):
+    _STATIC_ENV_TYPES[_e] = ("algorithm", _e)
+_STATIC_ENV_TYPES.update(
+    {
+        "figure": ("figure", "figure"),
+        "wrapfigure": ("figure", "wrapfigure"),
+        "table": ("table", "table"),
+        "abstract": ("abstract", None),
+        "proof": ("proof", None),
+        "thebibliography": ("bibliography", "thebibliography"),
+    }
+)
+# entornos donde un [..] inmediato es argumento opcional (título, no contenido)
+_OPT_ARG_TYPES = {"math_result", "proof", "figure", "table", "list", "algorithm"}
+# entornos cuyo texto del chunk es el contenido interior (sin \begin/\end)
+_INNER_TEXT_TYPES = {"math_result", "proof", "abstract"}
+
+_LEVELS = ("chapter", "section", "subsection", "subsubsection", "paragraph", "subparagraph")
+_NEWTHM_RE = re.compile(
+    r"\\newtheorem(\*?)\s*\{([^}]+)\}\s*(?:\[([^\]]+)\])?\s*"
+    r"\{((?:[^{}]|\{[^{}]*\})*)\}\s*(?:\[([^\]]+)\])?"
+)
+_DECLTHM_RE = re.compile(r"\\declaretheorem\s*(?:\[([^\]]*)\])?\s*\{([^}]+)\}")
+_LABEL_RE = re.compile(r"\\label\{([^}]+)\}")
+_REF_RE = re.compile(r"\\(?:ref|eqref|autoref|cref|Cref|vref|pageref)\*?\{([^}]+)\}")
+_CITE_RE = re.compile(r"\\cite[a-zA-Z]*\*?(?:\[[^\]]*\])*\{([^}]+)\}")
+_FRONT_RE = re.compile(
+    r"^\\(title|author|date|affiliation|affil|address|email|keywords|"
+    r"maketitle|thanks|institute|tableofcontents)\b"
+)
+_BIB_CMD_RE = re.compile(r"^\\(bibliography|bibliographystyle|printbibliography)\b")
+_NOISE_RE = re.compile(
+    r"^(\\(label|newpage|clearpage|pagebreak|noindent|vspace\*?|hspace\*?|"
+    r"centering|bigskip|medskip|smallskip|appendix|par|FloatBarrier)\b"
+    r"(\[[^\]]*\])?(\{[^}]*\})*\s*)+$"
+)
+_RUNIN_RE = re.compile(
+    r"^(?:\\noindent\s*)?\\(?:textbf|emph|textit|textsc)\s*\{\s*"
+    r"([A-Za-z][A-Za-z ]{1,30}?)\s*([.:])?\s*\}\s*([.:])?"
+)
+_RUNIN_WORDS = {k: k for k in _KIND_KEYWORDS}
+_RUNIN_WORDS.update({"note": "note", "proof sketch": "proof_sketch",
+                     "sketch of proof": "proof_sketch", "proof": "proof"})
+_INPUT_RE = re.compile(r"\\(?:input|include|subfile)\s*\{([^}]+)\}")
+
+
+# ---------------------------------------------------------------- utilidades
+def _strip_comments(text: str) -> str:
+    text = re.sub(r"(?<!\\)%[^\n]*", "", text)
+    # entorno `comment` (paquete comment/verbatim): contenido desactivado
+    return re.sub(r"\\begin\{comment\}.*?\\end\{comment\}", "", text, flags=re.S)
+
+
+# ----------------------------------------- subtipos de párrafo y rol de sección
+_ROADMAP_RE = re.compile(
+    r"^(?:the (?:rest|remainder) of (?:this|the) (?:paper|article|work|manuscript)"
+    r"|(?:this|the) (?:paper|article|work|manuscript) is (?:organi[sz]ed|structured)"
+    r"|the (?:paper|article) (?:is )?(?:organi[sz]ed|structured)"
+    r"|the outline of (?:this|the) (?:paper|article))",
+    re.I,
+)
+_LEADIN_START_RE = re.compile(
+    r"^(?:then|thus|hence|therefore|so|here|we have|we find|we obtain|we get|"
+    r"this gives|it follows|proceeding|consequently|in particular|using) ",
+    re.I,
+)
+# arranca a media frase tras una ecuación: se pega a lo anterior
+_CONT_START_RE = re.compile(
+    r"^(?:where|with|such that|and|which|whose|for|if|since|as|at|in which) ",
+    re.I,
+)
+_NOTATION_RE = re.compile(
+    r"\$[^$]+\$\s*(?:is|are|denotes?|represents?|stands? for)\b"
+)
+_ACK_RE = re.compile(r"acknowledg|funding|data availability", re.I)
+
+_ROLE_PATTERNS = (
+    ("acknowledgements", re.compile(r"acknowledg|funding|data availability", re.I)),
+    ("introduction", re.compile(r"introduc|motivation|overview", re.I)),
+    ("conclusion", re.compile(r"conclu|summary|outlook|future work|final remarks", re.I)),
+    ("background", re.compile(
+        r"background|preliminar|related work|literature|state of the art|notation|"
+        r"review|setting|setup|set-up", re.I)),
+    ("results", re.compile(
+        r"result|experiment|numeric|simulation|evaluat|validation|application|"
+        r"case stud|benchmark|test", re.I)),
+    ("discussion", re.compile(r"discussion|limitation", re.I)),
+    ("method", re.compile(
+        r"method|model|approach|derivation|formulation|framework|theor|analysis|"
+        r"algorithm|construction|proof", re.I)),
+)
+
+
+def _section_role(title: Optional[str], appendix: bool) -> Optional[str]:
+    if appendix:
+        return "appendix"
+    if not title:
+        return None
+    t = _clean_title(title)
+    for role, rx in _ROLE_PATTERNS:
+        if rx.search(t):
+            return role
+    return "other"
+
+
+def _count_rows(eq_text: str) -> int:
+    """Nº de líneas de una ecuación multilínea (cuenta los saltos \\\\)."""
+    body = re.sub(r"\\begin\{[^}]+\}|\\end\{[^}]+\}", "", eq_text)
+    rows = [r for r in re.split(r"\\\\(?:\[[^\]]*\])?", body) if r.strip()]
+    return max(len(rows), 1)
+
+
+def _paragraph_subtype(text: str) -> Optional[str]:
+    t = text.strip()
+    plain = re.sub(r"\s+", " ", t)
+    if _ROADMAP_RE.match(plain):
+        return "roadmap"
+    if re.match(r"^[a-z]", plain) or _CONT_START_RE.match(plain):
+        return "continuation"
+    if len(plain) < 200 and (
+        re.search(r"[,:]$", plain)
+        or _LEADIN_START_RE.match(plain)
+        or not re.search(r"[.!?]\)?$", plain)
+    ):
+        return "lead_in"
+    if len(_NOTATION_RE.findall(plain)) >= 2:
+        return "notation"
+    return None
+
+
+def _skip_ws(text: str, i: int) -> int:
+    while i < len(text) and text[i] in " \t\r\n":
+        i += 1
+    return i
+
+
+def _read_group(text: str, i: int, open_ch: str = "{", close_ch: str = "}"):
+    """Lee un grupo balanceado que empieza en text[i]. Devuelve (contenido, fin)."""
+    if i >= len(text) or text[i] != open_ch:
+        return None, i
+    depth = 0
+    j = i
+    while j < len(text):
+        c = text[j]
+        if c == "\\":
+            j += 2
+            continue
+        if c == open_ch:
+            depth += 1
+        elif c == close_ch:
+            depth -= 1
+            if depth == 0:
+                return text[i + 1 : j], j + 1
+        j += 1
+    return None, i
+
+
+def _find_env_end(text: str, start: int, name: str):
+    """Busca el \\end{name} que cierra el entorno (cuenta anidamiento)."""
+    pat = re.compile(r"\\(begin|end)\{" + re.escape(name) + r"\}")
+    depth = 1
+    for m in pat.finditer(text, start):
+        depth += 1 if m.group(1) == "begin" else -1
+        if depth == 0:
+            return m.start(), m.end()
+    return None
+
+
+def _split_long(text: str, limit: int = MAX_CHUNK_CHARS) -> List[str]:
+    if len(text) <= limit:
+        return [text]
+    tokens = re.split(r"((?<=[.!?])\s+|\n)", text)
+    parts: List[str] = []
+    cur = ""
+    for tok in tokens:
+        if cur and len(cur) + len(tok) > limit:
+            parts.append(cur)
+            cur = ""
+        while len(tok) > limit:
+            parts.append(tok[:limit])
+            tok = tok[limit:]
+        cur += tok
+    if cur:
+        parts.append(cur)
+    return [p.strip() for p in parts if p.strip()]
+
+
+def _split_keys(found: List[str]) -> List[str]:
+    out: List[str] = []
+    for grp in found:
+        for k in grp.split(","):
+            k = k.strip()
+            if k and k not in out:
+                out.append(k)
+    return out
+
+
+def _clean_title(title: str) -> str:
+    return re.sub(r"\\[A-Za-z]+\s*|[{}]", "", title).strip()
+
+
+def _kind_from_title(title: str, alias: str) -> str:
+    low = _clean_title(title).lower()
+    for kind in _KIND_KEYWORDS:
+        if kind in low:
+            return kind
+    if alias in DEFAULT_THEOREM_ALIASES:
+        return DEFAULT_THEOREM_ALIASES[alias]
+    slug = re.sub(r"[^a-z0-9]+", "_", low).strip("_")
+    return slug or alias
+
+
+# --------------------------------------------------- preámbulo / teoremas
+def _parse_theorem_defs(text: str) -> Dict[str, Dict[str, Any]]:
+    defs: Dict[str, Dict[str, Any]] = {
+        alias: {
+            "kind": kind, "title": kind.capitalize(), "numbered": True,
+            "counter": alias, "within": None,
+        }
+        for alias, kind in DEFAULT_THEOREM_ALIASES.items()
+    }
+    for m in _NEWTHM_RE.finditer(text):
+        star, alias, shared, title, within = m.groups()
+        alias = alias.strip()
+        defs[alias] = {
+            "kind": _kind_from_title(title, alias),
+            "title": _clean_title(title) or alias,
+            "numbered": not star,
+            "counter": shared.strip() if shared else alias,
+            "within": within.strip() if within else None,
+        }
+    for m in _DECLTHM_RE.finditer(text):
+        opts, alias = m.group(1) or "", m.group(2).strip()
+        nm = re.search(r"name\s*=\s*\{?([^,}\]]+)", opts)
+        title = nm.group(1).strip() if nm else alias
+        defs[alias] = {
+            "kind": _kind_from_title(title, alias),
+            "title": _clean_title(title) or alias,
+            "numbered": not re.search(r"numbered\s*=\s*no", opts),
+            "counter": alias,
+            "within": None,
+        }
+    for alias, info in defs.items():  # contadores compartidos heredan "within"
+        root = defs.get(info["counter"])
+        if root and info["counter"] != alias and not info["within"]:
+            info["within"] = root["within"]
+    return defs
+
+
+def _extract_body(text: str) -> str:
+    m = re.search(r"\\begin\{document\}", text)
+    body = text[m.end():] if m else text
+    end = body.rfind("\\end{document}")
+    return body[:end] if end != -1 else body
+
+
+# ----------------------------------------------------------- segmentación
+def _build_event_regex(env_names) -> re.Pattern:
+    names = "|".join(re.escape(n) for n in sorted(env_names, key=len, reverse=True))
+    return re.compile(
+        r"(?P<sec>\\(?P<lvl>" + "|".join(_LEVELS) + r")(?![A-Za-z])(?P<star>\*?)"
+        r"[ \t]*(?:\[[^\]\n]*\])?[ \t\n]*\{)"
+        r"|(?P<begin>\\begin\{(?P<env>" + names + r")(?P<estar>\*?)\})"
+        r"|(?P<disp>(?<!\\)\\\[|(?<!\\)\$\$)"
+        r"|(?P<app>\\appendix(?![A-Za-z]))"
+        r"|(?P<blank>\n[ \t]*\n)"
+    )
+
+
+def _segment_blocks(body: str, env_types: Dict[str, tuple]) -> List[Dict[str, Any]]:
+    event = _build_event_regex(env_types)
+    blocks: List[Dict[str, Any]] = []
+    pos = 0
+    text_start = 0
+
+    def flush(upto: int) -> None:
+        seg = body[text_start:upto].strip()
+        if seg:
+            blocks.append({"kind": "text", "text": seg})
+
+    while True:
+        m = event.search(body, pos)
+        if not m:
+            flush(len(body))
+            break
+
+        if m.group("blank"):
+            flush(m.start())
+            text_start = pos = m.end()
+
+        elif m.group("sec"):
+            title, end = _read_group(body, m.end() - 1)
+            if title is None:
+                pos = m.end()
+                continue
+            lm = re.match(r"\s*\\label\{([^}]+)\}", body[end:])
+            labels = [lm.group(1)] if lm else []
+            if lm:
+                end += lm.end()
+            flush(m.start())
+            blocks.append(
+                {
+                    "kind": "heading", "level": m.group("lvl"),
+                    "star": bool(m.group("star")), "title": title.strip(),
+                    "labels": labels, "text": body[m.start():end].strip(),
+                }
+            )
+            text_start = pos = end
+
+        elif m.group("begin"):
+            base, star = m.group("env"), bool(m.group("estar"))
+            name = base + ("*" if star else "")
+            ctype = env_types[base][0]
+            opt = None
+            inner_start = m.end()
+            if ctype in _OPT_ARG_TYPES:
+                j = _skip_ws(body, m.end())
+                if j < len(body) and body[j] == "[":
+                    opt_val, j2 = _read_group(body, j, "[", "]")
+                    if opt_val is not None:
+                        opt, inner_start = opt_val.strip(), j2
+            found = _find_env_end(body, m.end(), name)
+            if not found:
+                pos = m.end()
+                continue
+            end_start, end_end = found
+            flush(m.start())
+            blocks.append(
+                {
+                    "kind": "env", "base": base, "star": star, "opt": opt,
+                    "text": body[m.start():end_end].strip(),
+                    "inner": body[inner_start:end_start],
+                }
+            )
+            text_start = pos = end_end
+
+        elif m.group("disp"):
+            opener = m.group("disp")
+            closer = "\\]" if opener == "\\[" else "$$"
+            idx = body.find(closer, m.end())
+            if idx == -1:
+                pos = m.end()
+                continue
+            flush(m.start())
+            blocks.append(
+                {"kind": "display", "text": body[m.start(): idx + len(closer)].strip()}
+            )
+            text_start = pos = idx + len(closer)
+
+        elif m.group("app"):
+            flush(m.start())
+            blocks.append({"kind": "appendix"})
+            text_start = pos = m.end()
+
+    return blocks
+
+
+# --------------------------------------------------------------- builder
+class _ChunkBuilder:
+    def __init__(self, arxiv_id, version, thm_defs, env_types):
+        self.arxiv_id = arxiv_id
+        self.version = version
+        self.thm_defs = thm_defs
+        self.env_types = env_types
+        self.chunks: List[Dict[str, Any]] = []
+        self.by_id: Dict[str, Dict[str, Any]] = {}
+        self.block_index = 0
+        self.section: Optional[str] = None
+        self.subsection: Optional[str] = None
+        self.section_title: Optional[str] = None
+        self.sec_counter = 0
+        self.subsec_counter = 0
+        self.appendix = False
+        self.counters: Dict[str, int] = {}
+        self.label_to_chunk: Dict[str, str] = {}
+        self.result_by_name: Dict[str, str] = {}
+        self.last_result: Optional[str] = None
+        self.role_override: Optional[str] = None
+
+    # -- emisión ----------------------------------------------------------
+    def emit(self, ctype, subtype, text, label=None, title=None, numbered=None,
+             labels=None, proves=None, split=True) -> Optional[str]:
+        text = text.strip()
+        if not text:
+            return None
+        parts = _split_long(text) if split else [text]
+        if labels is None:
+            labels = _split_keys(_LABEL_RE.findall(text))
+        sec_str = f"sec{self.section}" if self.section else "sec0"
+        sub_str = (
+            f"_sub{self.subsection.replace('.', '_')}" if self.subsection else ""
+        )
+        first_id = None
+        for i, part in enumerate(parts, 1):
+            cid = f"{self.arxiv_id}_{self.version}_{sec_str}{sub_str}_b{self.block_index}"
+            chunk = {
+                "chunk_id": cid,
+                "arxiv_id": self.arxiv_id,
+                "version": self.version,
+                "section": self.section,
+                "subsection": self.subsection,
+                "section_title": self.section_title,
+                "section_role": self.role_override
+                or _section_role(self.section_title, self.appendix),
+                "type": ctype,
+                "subtype": subtype,
+                "label": label,
+                "title": title,
+                "numbered": numbered,
+                "labels": labels,
+                "refs": _split_keys(_REF_RE.findall(part)),
+                "cites": _split_keys(_CITE_RE.findall(part)),
+                "proves": proves,
+                "text": part,
+                "block_index": self.block_index,
+                "part": f"{i}/{len(parts)}" if len(parts) > 1 else None,
+            }
+            self.chunks.append(chunk)
+            self.by_id[cid] = chunk
+            self.block_index += 1
+            if first_id is None:
+                first_id = cid
+        for lb in labels:
+            self.label_to_chunk[lb] = first_id
+        return first_id
+
+    # -- numeración -------------------------------------------------------
+    def _next_number(self, info) -> str:
+        key = info["counter"]
+        self.counters[key] = self.counters.get(key, 0) + 1
+        n = self.counters[key]
+        if info["within"] == "section" and self.section:
+            return f"{self.section}.{n}"
+        if info["within"] == "subsection" and self.subsection:
+            return f"{self.subsection}.{n}"
+        return str(n)
+
+    def _reset_counters(self, level: str) -> None:
+        for info in self.thm_defs.values():
+            if info["within"] == level or (level == "section" and info["within"] == "subsection"):
+                self.counters[info["counter"]] = 0
+
+    # -- manejadores ------------------------------------------------------
+    def handle_heading(self, b) -> None:
+        lvl, title, star = b["level"], b["title"], b["star"]
+        label = title
+        numbered = not star
+        subtype = lvl
+        if lvl in ("chapter", "section"):
+            self.role_override = None
+        elif _ACK_RE.search(_clean_title(title)):
+            # \paragraph{Acknowledgements} etc.: es un bloque de agradecimientos
+            subtype = "acknowledgements"
+            self.role_override = "acknowledgements"
+        if lvl == "section":
+            self.last_result = None
+            if star:
+                self.section, self.subsection = None, None
+            else:
+                self.sec_counter += 1
+                self.subsec_counter = 0
+                self.section = (
+                    chr(ord("A") + self.sec_counter - 1)
+                    if self.appendix and self.sec_counter <= 26
+                    else str(self.sec_counter)
+                )
+                self.subsection = None
+                self._reset_counters("section")
+                prefix = "Appendix" if self.appendix else "Section"
+                label = f"{prefix} {self.section}: {title}"
+            self.section_title = title
+        elif lvl == "subsection":
+            if not star:
+                self.subsec_counter += 1
+                self.subsection = (
+                    f"{self.section}.{self.subsec_counter}"
+                    if self.section else str(self.subsec_counter)
+                )
+                self._reset_counters("subsection")
+                label = f"Subsection {self.subsection}: {title}"
+        else:
+            label = f"{lvl.capitalize()}: {title}"
+        self.emit("heading", subtype, b["text"], label=label, title=title,
+                  numbered=numbered, labels=b["labels"], split=False)
+
+    def handle_text(self, b) -> None:
+        text = b["text"]
+        if _NOISE_RE.match(text):
+            return
+        if not re.search(r"[A-Za-z]{2}", re.sub(r"\\[A-Za-z]+", "", text)):
+            return
+        if _FRONT_RE.match(text):
+            self._emit_frontmatter(text)
+        elif _BIB_CMD_RE.match(text):
+            self.emit("bibliography", "command", text)
+        else:
+            # Rótulo explícito escrito a mano: \textbf{Remark.} ... (lista cerrada)
+            m = _RUNIN_RE.match(text)
+            sub = title = None
+            if m:
+                word = m.group(1).strip().lower()
+                if (m.group(2) or m.group(3)) and word in _RUNIN_WORDS:
+                    sub, title = _RUNIN_WORDS[word], m.group(1).strip()
+            if sub is None:
+                sub = _paragraph_subtype(text)
+            self.emit("paragraph", sub, text, title=title)
+
+    def _emit_frontmatter(self, text: str) -> None:
+        """Divide \\title/\\author/\\affiliation... en un chunk cada uno."""
+        kinds = {
+            "title": "title", "author": "authors", "affiliation": "affiliation",
+            "affil": "affiliation", "address": "affiliation",
+            "institute": "affiliation", "email": "email", "keywords": "keywords",
+            "date": "date", "thanks": "thanks",
+        }
+        rx = re.compile(
+            r"\\(title|author|affiliation|affil|address|institute|email|keywords|"
+            r"date|thanks)\*?(?:\[[^\]]*\])?\s*\{"
+        )
+        found, pos = [], 0
+        while True:
+            m = rx.search(text, pos)
+            if not m:
+                break
+            content, end = _read_group(text, m.end() - 1)
+            if content is None:
+                pos = m.end()
+                continue
+            found.append((kinds[m.group(1)], text[m.start():end]))
+            pos = end
+        if not found:
+            self.emit("frontmatter", None, text)
+            return
+        for sub, piece in found:
+            self.emit("frontmatter", sub, piece, split=False)
+
+    def handle_display(self, b) -> None:
+        self.emit("equation", "display", b["text"], numbered=False, split=False)
+
+    def _resolve_proof_target(self, opt: Optional[str]) -> Optional[str]:
+        if opt:
+            for key in _split_keys(_REF_RE.findall(opt)):
+                if key in self.label_to_chunk:
+                    return self.label_to_chunk[key]
+            m = re.search(r"([A-Za-z]+)[~\s]+(\d+(?:\.\d+)*|[A-Z]\.\d+)", opt)
+            if m:
+                hit = self.result_by_name.get(f"{m.group(1)} {m.group(2)}".lower())
+                if hit:
+                    return hit
+        return self.last_result
+
+    def handle_env(self, b) -> None:
+        base, star, opt = b["base"], b["star"], b["opt"]
+        ctype, sub = self.env_types[base]
+        text = b["text"]
+        inner = b["inner"].strip()
+        out_text = inner if ctype in _INNER_TEXT_TYPES else text
+        env_labels = None
+        if ctype in ("math_result", "proof"):
+            # la etiqueta va al campo `labels`, no se deja suelta en el texto
+            env_labels = _split_keys(_LABEL_RE.findall(inner))
+            out_text = re.sub(r"\\label\{[^}]+\}\s*", "", out_text).strip()
+
+        if ctype == "math_result":
+            info = self.thm_defs[base]
+            numbered = (not star) and info["numbered"]
+            name = info["title"]
+            number = self._next_number(info) if numbered else None
+            label = name + (f" {number}" if number else "")
+            if opt:
+                label += f" ({opt})"
+            cid = self.emit(ctype, sub, out_text, label=label, title=opt,
+                            numbered=numbered, labels=env_labels)
+            if cid:
+                if number:
+                    self.result_by_name[f"{name} {number}".lower()] = cid
+                    self.result_by_name[f"{sub} {number}".lower()] = cid
+                self.last_result = cid
+
+        elif ctype == "proof":
+            target = self._resolve_proof_target(opt)
+            label = "Proof" + (f" ({opt})" if opt else "")
+            self.emit(ctype, sub, out_text, label=label, title=opt, proves=target,
+                      labels=env_labels)
+
+        elif ctype == "equation":
+            self.emit(ctype, sub, out_text, numbered=not star, split=False)
+            self.chunks[-1]["n_rows"] = _count_rows(out_text)
+
+        elif ctype in ("figure", "table"):
+            caption = None
+            idx = text.find("\\caption")
+            if idx != -1:
+                j = idx + len("\\caption")
+                if j < len(text) and text[j] == "*":
+                    j += 1
+                j = _skip_ws(text, j)
+                if j < len(text) and text[j] == "[":
+                    _, j = _read_group(text, j, "[", "]")
+                j = _skip_ws(text, j)
+                caption, _ = _read_group(text, j)
+                caption = caption.strip() if caption else None
+            body_text = (caption or out_text) if ctype == "figure" else out_text
+            self.emit(ctype, sub, body_text, title=caption, numbered=not star,
+                      labels=_split_keys(_LABEL_RE.findall(text)))
+
+        elif ctype == "abstract":
+            self.emit(ctype, sub, out_text, label="Abstract")
+
+        elif ctype == "bibliography":
+            inner = re.sub(r"^\s*\{[^{}]*\}", "", inner)  # argumento {99} del entorno
+            for entry in re.split(r"(?=\\bibitem)", inner):
+                entry = entry.strip()
+                if not entry:
+                    continue
+                km = re.match(r"\\bibitem(?:\[[^\]]*\])?\{([^}]+)\}", entry)
+                self.emit("bibliography", "bibitem", entry,
+                          label=km.group(1) if km else None, labels=[])
+
+        else:  # list, code, algorithm
+            self.emit(ctype, sub, out_text, title=opt)
+
+    def finish(self) -> List[Dict[str, Any]]:
+        for ch in self.chunks:
+            if ch["proves"] and ch["proves"] in self.by_id:
+                tgt = self.by_id[ch["proves"]]
+                tgt.setdefault("proved_by", [])
+                if ch["chunk_id"] not in tgt["proved_by"]:
+                    tgt["proved_by"].append(ch["chunk_id"])
+        for ch in self.chunks:
+            if ch["type"] == "math_result":
+                ch.setdefault("proved_by", [])
+        return self._merge_fragments()
+
+    def _merge_fragments(self) -> List[Dict[str, Any]]:
+        """Fusiona fragmentos de enlace con la ecuación a la que pertenecen.
+
+        - `lead_in` (p. ej. "Then,") se antepone a la ecuación siguiente.
+        - `continuation` (empieza en minúscula: "where ...") se añade al chunk
+          anterior si es una ecuación o un párrafo de la misma sección.
+        El chunk absorbente conserva su type/subtype y recibe `merged_ids`
+        (los chunk_id absorbidos) y `merged_text_roles`.
+        """
+        out: List[Dict[str, Any]] = []
+        carry: Optional[Dict[str, Any]] = None  # lead_in pendiente
+
+        def absorb(host, frag, before: bool) -> None:
+            host["text"] = (
+                frag["text"] + "\n" + host["text"] if before
+                else host["text"] + "\n" + frag["text"]
+            )
+            host.setdefault("merged_ids", []).append(frag["chunk_id"])
+            host.setdefault("merged_roles", []).append(frag["subtype"])
+            host["refs"] = _split_keys(host["refs"] + frag["refs"])
+            host["cites"] = _split_keys(host["cites"] + frag["cites"])
+
+        for ch in self.chunks:
+            is_frag = ch["type"] == "paragraph" and ch["part"] is None
+            if carry is not None:
+                same = carry["section"] == ch["section"] and carry["subsection"] == ch["subsection"]
+                if ch["type"] == "equation" and same:
+                    absorb(ch, carry, before=True)
+                else:
+                    out.append(carry)
+                carry = None
+            if is_frag and ch["subtype"] == "lead_in":
+                carry = ch
+                continue
+            if is_frag and ch["subtype"] == "continuation" and out:
+                prev = out[-1]
+                if (
+                    prev["type"] in ("equation", "paragraph")
+                    and prev["part"] is None
+                    and prev["section"] == ch["section"]
+                    and prev["subsection"] == ch["subsection"]
+                ):
+                    absorb(prev, ch, before=False)
+                    continue
+            out.append(ch)
+        if carry is not None:
+            out.append(carry)
+        for ch in out:
+            self.by_id[ch["chunk_id"]] = ch
+        return out
+
+
+def chunk_latex_document(
+    latex_content: str, arxiv_id: str, version: str = "v1"
+) -> List[Dict[str, Any]]:
+    """Segmenta el contenido de un documento LaTeX en fragmentos semánticos (chunks)."""
+    text = _strip_comments(latex_content)
+    thm_defs = _parse_theorem_defs(text)
+    env_types = dict(_STATIC_ENV_TYPES)
+    for alias, info in thm_defs.items():
+        if alias not in _STATIC_ENV_TYPES:
+            env_types[alias] = ("math_result", info["kind"])
+
+    builder = _ChunkBuilder(arxiv_id, version, thm_defs, env_types)
+    for block in _segment_blocks(_extract_body(text), env_types):
+        kind = block["kind"]
+        if kind == "heading":
+            builder.handle_heading(block)
+        elif kind == "env":
+            builder.handle_env(block)
+        elif kind == "display":
+            builder.handle_display(block)
+        elif kind == "appendix":
+            builder.appendix = True
+            builder.sec_counter = 0
+            builder.section = builder.subsection = None
+        else:
+            builder.handle_text(block)
+    return builder.finish()
+
+
+# ------------------------------------------------- lectura del código fuente
+def _find_tex_file(files: Dict[str, str], name: str) -> Optional[str]:
+    n = name.strip().replace("\\", "/")
+    if n.startswith("./"):
+        n = n[2:]
+    for cand in (n, n + ".tex"):
+        for key in files:
+            if key == cand or key.endswith("/" + cand):
+                return key
+    return None
+
+
+def _expand_inputs(
+    files: Dict[str, str], key: str, seen: Optional[set] = None, depth: int = 0
+) -> str:
+    seen = seen or set()
+    if key in seen or depth > 10:
+        return ""
+    seen = seen | {key}
+
+    def repl(m: re.Match) -> str:
+        target = _find_tex_file(files, m.group(1))
+        return "\n\n" + _expand_inputs(files, target, seen, depth + 1) + "\n\n" if target else ""
+
+    return _INPUT_RE.sub(repl, files[key])
+
+
+def _inject_bbl(latex: str, bbl_files: Dict[str, str]) -> str:
+    """Si la bibliografía vive en un .bbl (BibTeX), la incrusta en su sitio."""
+    if not bbl_files or "\\begin{thebibliography}" in latex:
+        return latex
+    bbl = next(
+        (v for v in bbl_files.values() if "\\begin{thebibliography}" in v), None
+    )
+    if not bbl:
+        return latex
+    new, n = re.subn(r"\\bibliography\s*\{[^}]*\}", lambda _m: "\n\n" + bbl + "\n\n", latex, count=1)
+    if n:
+        return new
+    end = latex.rfind("\\end{document}")
+    return latex[:end] + "\n\n" + bbl + "\n\n" + latex[end:] if end != -1 else latex + "\n\n" + bbl
+
+
+def _assemble_latex(files: Dict[str, str]) -> str:
+    """Escoge el fichero principal y expande \\input/\\include en orden."""
+    files = {k: _strip_comments(v) for k, v in files.items()}
+    bbl_files = {k: v for k, v in files.items() if k.lower().endswith(".bbl")}
+    files = {k: v for k, v in files.items() if not k.lower().endswith(".bbl")}
+    mains = [k for k, v in files.items() if "\\begin{document}" in v]
+    if mains:
+        main = max(mains, key=lambda k: len(files[k]))
+        return _inject_bbl(_expand_inputs(files, main), bbl_files)
+    return _inject_bbl("\n\n".join(files[k] for k in sorted(files)), bbl_files)
+
+
+def process_latex_source_file(
+    source_path: str, arxiv_id: str, version: str
+) -> List[Dict[str, Any]]:
+    """Extrae el contenido .tex del paquete tar.gz descargado y genera los chunks."""
+    if not source_path or not os.path.exists(source_path):
+        return []
+
+    files: Dict[str, str] = {}
+    try:
+        if tarfile.is_tarfile(source_path):
+            with tarfile.open(source_path, "r:*") as tar:
+                for member in tar.getmembers():
+                    if member.isfile() and member.name.lower().endswith((".tex", ".bbl")):
+                        f = tar.extractfile(member)
+                        if f:
+                            name = member.name.replace("\\", "/").lstrip("./")
+                            files[name] = f.read().decode("utf-8", errors="ignore")
+        else:
+            try:  # arXiv a veces sirve un único .tex comprimido con gzip
+                with gzip.open(source_path, "rb") as g:
+                    raw = g.read()
+            except OSError:
+                with open(source_path, "rb") as f:
+                    raw = f.read()
+            if raw[:4] == b"%PDF":  # arXiv sin fuentes LaTeX: devuelve el PDF
+                logger.warning(f"  └─ [{arxiv_id}] El 'source' es un PDF, sin LaTeX.")
+                return []
+            files["main.tex"] = raw.decode("utf-8", errors="ignore")
+    except Exception as e:
+        logger.error(f"  └─ [{arxiv_id}] Error al leer el código LaTeX: {e}")
+        return []
+
+    full_latex = _assemble_latex(files)
+    if not full_latex.strip():
+        return []
+
+    return chunk_latex_document(full_latex, arxiv_id=arxiv_id, version=version)
+
+
+def rechunk_existing(root_dir: str) -> None:
+    """Regenera chunks_v3.json de todos los source.tar.gz ya descargados (sin LLM)."""
+    from collections import Counter
+
+    for name in sorted(os.listdir(root_dir)):
+        folder = os.path.join(root_dir, name)
+        src = os.path.join(folder, "source.tar.gz")
+        if not os.path.isfile(src):
+            continue
+        m = re.match(r"^(.+?)(v\d+)?$", name)
+        arxiv_id, version = m.group(1), (m.group(2) or "v1")
+        chunks = process_latex_source_file(src, arxiv_id, version)
+        if not chunks:
+            logger.warning(f"[{name}] sin chunks")
+            continue
+        with open(os.path.join(folder, "chunks_v3.json"), "w", encoding="utf-8") as f:
+            json.dump(chunks, f, ensure_ascii=False, indent=2)
+        stats = Counter(
+            f"{c['type']}/{c['subtype']}" if c["subtype"] else c["type"] for c in chunks
+        )
+        logger.info(f"[{name}] {len(chunks)} chunks: {dict(stats.most_common())}")
+
+
+# ==============================================================================
+# FUNCIONES AUXILIARES DE DESCARGA Y ARCHIVOS (I/O BLOQUEANTE A HILOS SEPARADOS)
+# ==============================================================================
+def _download_pdf_sync(paper, target_dir):
+    paper_id = paper.get_short_id().replace("/", "_")
+    paper_folder = os.path.join(target_dir, paper_id)
+    os.makedirs(paper_folder, exist_ok=True)
+
+    pdf_path = os.path.join(paper_folder, "document.pdf")
+    if not os.path.exists(pdf_path):
+        try:
+            urllib.request.urlretrieve(paper.pdf_url, pdf_path)
+            logger.info(f"  ✓ [{paper_id}] PDF downloaded successfully.")
+        except Exception as e:
+            logger.error(f"  └─ [{paper_id}] Error downloading PDF: {e}")
+            return None
+    return pdf_path
+
+
+async def download_pdf(paper, target_dir):
+    return await asyncio.to_thread(_download_pdf_sync, paper, target_dir)
+
+
+def _download_tar_sync(paper, target_dir):
+    paper_id = paper.get_short_id().replace("/", "_")
+    source_url = paper.entry_id.replace("/abs/", "/src/")
+    paper_folder = os.path.join(target_dir, paper_id)
+    source_path = os.path.join(paper_folder, "source.tar.gz")
+
+    if not os.path.exists(source_path):
+        try:
+            urllib.request.urlretrieve(source_url, source_path)
+            logger.info(
+                f"  ✓ [{paper_id}] LaTeX source downloaded successfully."
+            )
+        except Exception as e:
+            logger.warning(
+                f"  └─ [{paper_id}] Error downloading source tar.gz: {e}"
+            )
+            return None
+    return source_path
+
+
+async def download_tar(paper, target_dir):
+    return await asyncio.to_thread(_download_tar_sync, paper, target_dir)
+
+
+def generate_json_metadata(
+    paper,
+    pdf_path: str | None = None,
+    source_path: str | None = None,
+    evaluation: PaperEvaluation | None = None,
+):
+    paper_folder = (
+        os.path.dirname(pdf_path)
+        if pdf_path
+        else (os.path.dirname(source_path) if source_path else ".")
+    )
+    raw_id = paper.get_short_id()
+
+    match = re.match(r"^(.+?)(v\d+)?$", raw_id)
+    if match:
+        arxiv_id = match.group(1)
+        version = match.group(2) if match.group(2) else "v1"
+    else:
+        arxiv_id = raw_id
+        version = "v1"
+
+    metadata = {
+        "arxiv_id": arxiv_id,
+        "version": version,
+        "title": paper.title.replace("\n", " ").strip(),
+        "authors": [author.name for author in paper.authors],
+        "abstract": paper.summary.replace("\n", " ").strip(),
+        "categories": paper.categories,
+        "published": (
+            paper.published.strftime("%Y-%m-%d") if paper.published else None
+        ),
+        "updated": (
+            paper.updated.strftime("%Y-%m-%d") if paper.updated else None
+        ),
+        "abs_url": paper.entry_id,
+        "pdf_url": paper.pdf_url,
+        "doi": paper.doi if paper.doi else None,
+        "local_pdf": (
+            os.path.relpath(pdf_path)
+            if pdf_path and os.path.exists(pdf_path)
+            else None
+        ),
+        "local_source": (
+            os.path.relpath(source_path)
+            if source_path and os.path.exists(source_path)
+            else None
+        ),
+        "language": "en",
+        "ingested_at": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
+        "llm_evaluation": (
+            {
+                "is_relevant": evaluation.is_relevant,
+                "reasoning": evaluation.reasoning,
+            }
+            if evaluation
+            else None
+        ),
+    }
+
+    json_path = os.path.join(paper_folder, "metadata.json")
+    with open(json_path, mode="w", encoding="utf-8") as f:
+        json.dump(metadata, f, ensure_ascii=False, indent=2)
+
+    logger.info(f"  ✓ [{arxiv_id}] Metadata JSON generated at: {json_path}")
+    return json_path, arxiv_id, version
+
+
+def save_metadata_csv(papers, target_dir):
+    csv_filename = "output1.csv"
+    csv_path = os.path.join(target_dir, csv_filename)
+
+    with open(csv_path, mode="w", newline="", encoding="utf-8") as file:
+        writer = csv.writer(file)
+        writer.writerow(["id", "title", "abstract"])
+
+        for paper in papers:
+            paper_id = paper.get_short_id()
+            title = paper.title.replace("\n", " ").strip()
+            abstract = paper.summary.replace("\n", " ").strip()
+            writer.writerow([paper_id, title, abstract])
+
+    logger.info(
+        f"  ✓ CSV generated successfully: '{csv_path}' ({len(papers)} records)"
+    )
+    return csv_path
+
+
+# ==============================================================================
+# EVALUACIÓN ASÍNCRONA Y PROCESAMIENTO
+# ==============================================================================
+async def evaluate_and_download_paper(
+    row, paper_obj, context, semaphore, target_dir
+):
+    async with semaphore:
+        paper_id = row["id"]
+        title = row["title"]
+        abstract = row["abstract"]
+
+        evaluation_prompt = f"""
+        [RESEARCH CONTEXT]
+        {context}
+
+        [ARTICLE TO EVALUATE]
+        ID: {paper_id}
+        Title: {title}
+        Abstract: {abstract}
+        """
+
+        logger.info(f"[{paper_id}] Evaluating with LLM...")
+
+        try:
+            result = await agent.run(evaluation_prompt)
+            evaluation = getattr(
+                result, "data", getattr(result, "output", None)
+            )
+
+            if isinstance(evaluation, PaperEvaluation):
+                logger.info(
+                    f"[{paper_id}] LLM Decision -> Relevant: {evaluation.is_relevant}"
+                )
+                logger.info(f"[{paper_id}] LLM Reason: {evaluation.reasoning}")
+
+                if evaluation.is_relevant:
+                    logger.info(f"[{paper_id}] RELEVANT: {title[:50]}...")
+                    if paper_obj:
+                        pdf_path = await download_pdf(paper_obj, target_dir)
+                        source_path = await download_tar(paper_obj, target_dir)
+
+                        _, arxiv_id, version = generate_json_metadata(
+                            paper_obj,
+                            pdf_path=pdf_path,
+                            source_path=source_path,
+                            evaluation=evaluation,
+                        )
+
+                        # Generar y guardar chunks semánticos RAG si existe el código LaTeX
+                        if source_path:
+                            chunks = await asyncio.to_thread(
+                                process_latex_source_file,
+                                source_path,
+                                arxiv_id,
+                                version,
+                            )
+                            if chunks:
+                                paper_folder = os.path.dirname(source_path)
+                                chunks_path = os.path.join(
+                                    paper_folder, "chunks_v3.json"
+                                )
+                                with open(
+                                    chunks_path, "w", encoding="utf-8"
+                                ) as f:
+                                    json.dump(
+                                        chunks, f, ensure_ascii=False, indent=2
+                                    )
+                                logger.info(
+                                    f"  ✓ [{paper_id}] Generated {len(chunks)} RAG chunks at: {chunks_path}"
+                                )
+                else:
+                    logger.info(
+                        f"[{paper_id}] Not relevant. Skipping download."
+                    )
+
+        except Exception as e:
+            logger.error(f"[{paper_id}] Error during evaluation: {e}")
+
+
+# ==============================================================================
+# FLUJO PRINCIPAL ASÍNCRONO
+# ==============================================================================
+async def main():
+
+    #PARÁMETROS DE BÚSQUEDA EN ARXIV
+    selected_category = "ALL"
+    keywords = ["convolutional codes", "erasure"]
+    search_field = "abs"
+    max_results = 100
+
+    query_parts = []
+    category_code = CATEGORIES.get(selected_category, "")
+    if category_code:
+        query_parts.append(f"cat:{category_code}*")
+
+    search_field_param = (
+        search_field if (search_field and search_field != "all") else "all"
+    )
+    clean_keywords = [kw.strip() for kw in keywords if kw and kw.strip()]
+    if clean_keywords:
+        kw_conditions = []
+        for kw in clean_keywords:
+            if " " in kw and not (kw.startswith('"') and kw.endswith('"')):
+                kw_conditions.append(f'{search_field_param}:"{kw}"')
+            else:
+                kw_conditions.append(f"{search_field_param}:{kw}")
+        query_parts.append("(" + " AND ".join(kw_conditions) + ")")
+
+    query_string = " AND ".join(query_parts) if query_parts else "all:*"
+    logger.info(f"--> Query sent to arXiv: {query_string}\n")
+
+    client = arxiv.Client()
+    search = arxiv.Search(
+        query=query_string,
+        max_results=max_results,
+        sort_by=arxiv.SortCriterion.SubmittedDate,
+    )
+
+    logger.info("--> Querying arXiv and retrieving metadata...")
+    papers = []
+    for i, paper in enumerate(client.results(search), start=1):
+        papers.append(paper)
+        logger.info(f"  [+] ({i}) Retrieved: {paper.title[:50]}...")
+
+    logger.info(
+        f"\n✓ Search completed. Total publications found: {len(papers)}\n"
+    )
+
+    save_metadata_csv(papers, output_dir)
+
+    csv_file = os.path.join(output_dir, "output1.csv")
+    papers_dict = {p.get_short_id(): p for p in papers}
+
+    with open(csv_file, mode="r", encoding="utf-8") as file:
+        reader = list(csv.DictReader(file))
+
+    semaphore = asyncio.Semaphore(4)
+    start_time = time.time()
+
+    tasks = [
+        evaluate_and_download_paper(
+            row=row,
+            paper_obj=papers_dict.get(row["id"]),
+            context=RESEARCH_CONTEXT,
+            semaphore=semaphore,
+            target_dir=output_dir,
+        )
+        for row in reader
+    ]
+
+    await asyncio.gather(*tasks)
+
+    total_time = time.time() - start_time
+    minutes, seconds = divmod(total_time, 60)
+    logger.info("\nTotal evaluation and processing time:")
+    logger.info(f"{int(minutes)} min {seconds:.2f} s")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--rechunk":
+        # python protoV3.py --rechunk [directorio]  -> re-chunkea sin LLM ni descargas
+        rechunk_existing(sys.argv[2] if len(sys.argv) > 2 else output_dir)
+    else:
+        asyncio.run(main())
