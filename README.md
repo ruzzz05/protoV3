@@ -130,3 +130,7 @@ Campos de cada chunk: `chunk_id`, `arxiv_id`, `version`, `section`, `subsection`
 - Si LM Studio no está cargado o el servidor no responde, las evaluaciones fallan.
 - Algunos artículos no tienen fuente LaTeX: solo se descarga el PDF y no hay chunks.
 - Las descargas no tienen reintentos.
+
+## Licencia
+
+[PolyForm Noncommercial 1.0.0](LICENSE): uso, copia y modificación libres para fines no comerciales. Uso comercial no permitido.
