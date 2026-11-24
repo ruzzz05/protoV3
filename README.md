@@ -22,7 +22,7 @@ pip install -r requirements.txt
 
 ```powershell
 python protoV3.py                                  # arXiv con las palabras clave por defecto
-python protoV3.py --sources all --keywords "fine-tuning" "large language models" "mixture of experts" --context-file contexto.txt
+python protoV3.py --sources all --keywords "fine-tuning" "large language models" "mixture of experts" --context-file contextos/moe-peft.txt
 python protoV3.py --sources arxiv,ieee --keywords "mixture of experts" --max-results 50
 python protoV3.py --rechunk [directorio]           # regenera chunks_v3.json sin LLM ni descargas (por defecto ./arxiv_output1)
 ```
@@ -32,7 +32,7 @@ python protoV3.py --rechunk [directorio]           # regenera chunks_v3.json sin
 | `--sources` | `arxiv`, `sciencedirect`, `ieee`, `springer`, varias separadas por coma, o `all`. Por defecto `arxiv`. |
 | `--keywords` | Palabras clave o frases; todas deben aparecer (AND). En inglés. |
 | `--max-results` | Máximo de resultados por fuente. Por defecto 100. |
-| `--context`, `--context-file` | Criterio de relevancia para el LLM. Si no se da, se usa `RESEARCH_CONTEXT` del código (hay que cambiarlo para cada tema). |
+| `--context`, `--context-file` | Criterio de relevancia para el LLM. Si no se da, se usa `RESEARCH_CONTEXT` del código (hay que cambiarlo para cada tema). En `contextos/` hay ejemplos, como `moe-peft.txt` (ajuste fino de LLMs MoE). |
 
 Salida en `./arxiv_output1/<id>/`: `metadata.json` (con el campo `source`), `document.pdf` si hay PDF abierto, y para arXiv también `source.tar.gz` y `chunks_v3.json`. Log en `process_rag_v3.log`. Los artículos que no son de arXiv se guardan con id `<fuente>_<doi>`.
 
