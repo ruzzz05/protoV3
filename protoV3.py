@@ -10,6 +10,8 @@ import sys
 import tarfile
 import argparse
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
@@ -1116,9 +1118,18 @@ def save_metadata_csv(papers, target_dir):
 # entry_id, pdf_url, doi), así el resto del pipeline no cambia.
 # Solo arXiv publica fuentes LaTeX; las demás fuentes aportan metadatos y
 # abstract (y PDF solo si la fuente da una URL abierta).
+#
+# Claves de API (variables de entorno o fichero .env en el directorio actual):
+#   ELSEVIER_API_KEY    Science Direct  https://dev.elsevier.com
+#   ELSEVIER_INSTTOKEN  (opcional) token institucional de Elsevier
+#   IEEE_API_KEY        IEEE Xplore     https://developer.ieee.org
+#   SPRINGER_API_KEY    Springer Nature https://dev.springernature.com
 # ==============================================================================
-SOURCES = ("arxiv",)
+SOURCES = ("arxiv", "sciencedirect", "ieee", "springer")
 DEFAULT_KEYWORDS = ["convolutional codes", "erasure"]
+HTTP_TIMEOUT = 30
+HTTP_HEADERS = {"User-Agent": "protoV3/1.0 (script de busqueda academica)"}
+PAGE_PAUSE = 0.5  # segundos entre peticiones, para respetar los límites de las APIs
 
 
 class PaperRecord:
@@ -1177,7 +1188,242 @@ def search_arxiv(keywords, max_results):
     return list(client.results(search))
 
 
-SEARCHERS = {"arxiv": search_arxiv}
+def load_env_file(path=".env"):
+    """Carga líneas CLAVE=valor de un .env sin pisar variables ya definidas."""
+    if not os.path.exists(path):
+        return
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            os.environ.setdefault(key.strip(), value.strip().strip("\"'"))
+
+
+def _http_json(url, headers=None, body=None, method=None, retries=2):
+    """Pide JSON. No registra la URL completa porque puede llevar la clave."""
+    hdrs = {**HTTP_HEADERS, **(headers or {})}
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        hdrs["Content-Type"] = "application/json"
+    parts = urllib.parse.urlsplit(url)
+    label = f"{parts.netloc}{parts.path}"
+    for attempt in range(retries + 1):
+        req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            if e.code == 429 and attempt < retries:
+                time.sleep(5 * (attempt + 1))
+                continue
+            hint = {
+                401: "clave no válida",
+                403: "sin permiso (revisa la clave o el plan)",
+                429: "límite de peticiones alcanzado",
+            }.get(e.code, "")
+            raise RuntimeError(f"HTTP {e.code} en {label} {hint}".strip()) from None
+
+
+def _require_key(env_name, source):
+    key = os.environ.get(env_name)
+    if not key:
+        logger.warning(f"[{source}] Falta la variable {env_name}; se omite esta fuente.")
+    return key
+
+
+def _bool_query(keywords):
+    """k1 AND "frase de k2" AND ... (sintaxis común a IEEE, Springer y Elsevier)."""
+    parts = []
+    for kw in (k.strip() for k in keywords if k and k.strip()):
+        parts.append(f'"{kw}"' if " " in kw and not kw.startswith('"') else kw)
+    return " AND ".join(parts)
+
+
+def _to_int(value, default=0):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def search_ieee(keywords, max_results):
+    """IEEE Xplore Metadata API. Hasta 200 registros por petición."""
+    api_key = _require_key("IEEE_API_KEY", "ieee")
+    if not api_key:
+        return []
+    papers = []
+    start = 1
+    while len(papers) < max_results:
+        params = urllib.parse.urlencode({
+            "querytext": _bool_query(keywords),
+            "max_records": min(200, max_results - len(papers)),
+            "start_record": start,
+            "sort_field": "publication_year",
+            "sort_order": "desc",
+            "apikey": api_key,
+        })
+        data = _http_json(
+            f"https://ieeexploreapi.ieee.org/api/v1/search/articles?{params}"
+        )
+        articles = data.get("articles") or []
+        if not articles:
+            break
+        for a in articles:
+            doi = a.get("doi") or None
+            raw = doi or a.get("article_number")
+            if not raw:
+                continue
+            year = a.get("publication_year")
+            open_access = str(a.get("access_type", "")).upper() == "OPEN_ACCESS"
+            papers.append(PaperRecord(
+                source="ieee",
+                paper_id=_make_id("ieee", raw),
+                title=a.get("title"),
+                summary=a.get("abstract") or "",
+                authors=[x.get("full_name") for x in
+                         (a.get("authors") or {}).get("authors", [])],
+                categories=[a["publication_title"]] if a.get("publication_title") else [],
+                published=_parse_date(f"{year}-01-01" if year else None),
+                entry_id=a.get("html_url") or "",
+                pdf_url=a.get("pdf_url") if open_access else None,
+                doi=doi,
+            ))
+        start += len(articles)
+        if start > _to_int(data.get("total_records")):
+            break
+        time.sleep(PAGE_PAUSE)
+    return papers[:max_results]
+
+
+def search_springer(keywords, max_results):
+    """Springer Nature Meta API v2. El plan Basic admite 25 registros por petición."""
+    api_key = _require_key("SPRINGER_API_KEY", "springer")
+    if not api_key:
+        return []
+    papers = []
+    start = 1
+    while len(papers) < max_results:
+        params = urllib.parse.urlencode({
+            "q": _bool_query(keywords),
+            "p": min(25, max_results - len(papers)),
+            "s": start,
+            "api_key": api_key,
+        })
+        data = _http_json(f"https://api.springernature.com/meta/v2/json?{params}")
+        records = data.get("records") or []
+        if not records:
+            break
+        for r in records:
+            doi = r.get("doi") or None
+            raw = doi or r.get("identifier")
+            if not raw:
+                continue
+            urls = r.get("url") or []
+            pdf = None
+            if str(r.get("openaccess", "")).lower() == "true":
+                pdf = next((u.get("value") for u in urls if u.get("format") == "pdf"), None)
+            html = next((u.get("value") for u in urls if u.get("format") == "html"), None)
+            papers.append(PaperRecord(
+                source="springer",
+                paper_id=_make_id("springer", raw),
+                title=r.get("title"),
+                summary=r.get("abstract") or "",
+                authors=[c.get("creator") for c in r.get("creators") or []],
+                categories=[r["publicationName"]] if r.get("publicationName") else [],
+                published=_parse_date(r.get("publicationDate")),
+                entry_id=html or (urls[0].get("value") if urls else ""),
+                pdf_url=pdf,
+                doi=doi,
+            ))
+        start += len(records)
+        total = _to_int(((data.get("result") or [{}])[0]).get("total"))
+        if start > total:
+            break
+        time.sleep(PAGE_PAUSE)
+    return papers[:max_results]
+
+
+def _sciencedirect_abstract(doi, headers):
+    """La búsqueda de Science Direct no devuelve abstract; se pide por DOI."""
+    if not doi:
+        return ""
+    url = (
+        "https://api.elsevier.com/content/article/doi/"
+        f"{urllib.parse.quote(doi, safe='/')}?view=META_ABS"
+    )
+    try:
+        data = _http_json(url, headers=headers)
+    except Exception as e:
+        logger.warning(f"[sciencedirect] Sin abstract para {doi}: {e}")
+        return ""
+    core = (data.get("full-text-retrieval-response") or {}).get("coredata") or {}
+    return re.sub(r"\s+", " ", core.get("dc:description") or "").strip()
+
+
+def search_sciencedirect(keywords, max_results):
+    """Elsevier ScienceDirect Search API v2 (PUT) + abstract por DOI."""
+    api_key = _require_key("ELSEVIER_API_KEY", "sciencedirect")
+    if not api_key:
+        return []
+    headers = {"X-ELS-APIKey": api_key, "Accept": "application/json"}
+    insttoken = os.environ.get("ELSEVIER_INSTTOKEN")
+    if insttoken:
+        headers["X-ELS-Insttoken"] = insttoken
+
+    papers = []
+    offset = 0
+    while len(papers) < max_results:
+        body = {
+            "qs": _bool_query(keywords),
+            "display": {
+                "offset": offset,
+                "show": min(100, max_results - len(papers)),
+                "sortBy": "date",
+            },
+        }
+        data = _http_json(
+            "https://api.elsevier.com/content/search/sciencedirect",
+            headers=headers, body=body, method="PUT",
+        )
+        results = data.get("results") or []
+        if not results:
+            break
+        for r in results:
+            doi = r.get("doi") or None
+            raw = doi or r.get("pii")
+            if not raw:
+                continue
+            papers.append(PaperRecord(
+                source="sciencedirect",
+                paper_id=_make_id("sciencedirect", raw),
+                title=r.get("title"),
+                authors=[a.get("name") for a in r.get("authors") or []],
+                categories=[r["sourceTitle"]] if r.get("sourceTitle") else [],
+                published=_parse_date(r.get("publicationDate") or r.get("loadDate")),
+                entry_id=r.get("uri") or "",
+                doi=doi,
+            ))
+        offset += len(results)
+        if offset >= _to_int(data.get("resultsFound")):
+            break
+        time.sleep(PAGE_PAUSE)
+
+    papers = papers[:max_results]
+    for p in papers:
+        p.summary = _sciencedirect_abstract(p.doi, headers)
+        time.sleep(PAGE_PAUSE)
+    return papers
+
+
+SEARCHERS = {
+    "arxiv": search_arxiv,
+    "sciencedirect": search_sciencedirect,
+    "ieee": search_ieee,
+    "springer": search_springer,
+}
 
 
 def resolve_sources(value):
@@ -1325,6 +1571,7 @@ async def evaluate_and_download_paper(
 # ==============================================================================
 async def main():
     global RESEARCH_CONTEXT
+    load_env_file()
     args = parse_args()
     if args.context_file:
         with open(args.context_file, encoding="utf-8") as f:
