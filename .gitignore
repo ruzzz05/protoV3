@@ -1,0 +1,9 @@
+# Claves de API: nunca se suben
+.env
+
+# Entorno, salida y caché
+.venv/
+arxiv_output1/
+__pycache__/
+*.pyc
+*.log
