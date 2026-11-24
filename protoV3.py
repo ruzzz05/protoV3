@@ -8,8 +8,10 @@ import os
 import re
 import sys
 import tarfile
+import argparse
 import time
 import urllib.request
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 
 import arxiv
@@ -970,6 +972,8 @@ def rechunk_existing(root_dir: str) -> None:
 # FUNCIONES AUXILIARES DE DESCARGA Y ARCHIVOS (I/O BLOQUEANTE A HILOS SEPARADOS)
 # ==============================================================================
 def _download_pdf_sync(paper, target_dir):
+    if not getattr(paper, "pdf_url", None):
+        return None
     paper_id = paper.get_short_id().replace("/", "_")
     paper_folder = os.path.join(target_dir, paper_id)
     os.makedirs(paper_folder, exist_ok=True)
@@ -990,6 +994,9 @@ async def download_pdf(paper, target_dir):
 
 
 def _download_tar_sync(paper, target_dir):
+    # Solo arXiv publica fuentes LaTeX descargables
+    if getattr(paper, "source", "arxiv") != "arxiv":
+        return None
     paper_id = paper.get_short_id().replace("/", "_")
     source_url = paper.entry_id.replace("/abs/", "/src/")
     paper_folder = os.path.join(target_dir, paper_id)
@@ -1060,6 +1067,7 @@ def generate_json_metadata(
             if source_path and os.path.exists(source_path)
             else None
         ),
+        "source": getattr(paper, "source", "arxiv"),
         "language": "en",
         "ingested_at": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
         "llm_evaluation": (
@@ -1098,6 +1106,139 @@ def save_metadata_csv(papers, target_dir):
         f"  ✓ CSV generated successfully: '{csv_path}' ({len(papers)} records)"
     )
     return csv_path
+
+
+# ==============================================================================
+# FUENTES DE BÚSQUEDA
+# ==============================================================================
+# Cada fuente devuelve objetos con la misma interfaz que arxiv.Result
+# (get_short_id, title, summary, authors, categories, published, updated,
+# entry_id, pdf_url, doi), así el resto del pipeline no cambia.
+# Solo arXiv publica fuentes LaTeX; las demás fuentes aportan metadatos y
+# abstract (y PDF solo si la fuente da una URL abierta).
+# ==============================================================================
+SOURCES = ("arxiv",)
+DEFAULT_KEYWORDS = ["convolutional codes", "erasure"]
+
+
+class PaperRecord:
+    """Artículo de cualquier fuente con la misma interfaz que arxiv.Result."""
+
+    def __init__(self, source, paper_id, title, summary="", authors=None,
+                 categories=None, published=None, updated=None, entry_id="",
+                 pdf_url=None, doi=None):
+        self.source = source
+        self._id = paper_id
+        self.title = (title or "").strip()
+        self.summary = (summary or "").strip()
+        self.authors = [SimpleNamespace(name=a) for a in (authors or []) if a]
+        self.categories = categories or []
+        self.published = published
+        self.updated = updated
+        self.entry_id = entry_id or ""
+        self.pdf_url = pdf_url or None
+        self.doi = doi or None
+
+    def get_short_id(self):
+        return self._id
+
+
+def _make_id(source, raw):
+    """Id seguro para usar como nombre de carpeta: <fuente>_<doi o id>."""
+    return f"{source}_" + re.sub(r"[^A-Za-z0-9._-]+", "_", str(raw))
+
+
+def _parse_date(value):
+    if not value:
+        return None
+    try:
+        return datetime.strptime(str(value)[:10], "%Y-%m-%d")
+    except ValueError:
+        m = re.match(r"(\d{4})", str(value))
+        return datetime(int(m.group(1)), 1, 1) if m else None
+
+
+def search_arxiv(keywords, max_results):
+    conditions = []
+    for kw in (k.strip() for k in keywords if k and k.strip()):
+        if " " in kw and not (kw.startswith('"') and kw.endswith('"')):
+            conditions.append(f'abs:"{kw}"')
+        else:
+            conditions.append(f"abs:{kw}")
+    query = "(" + " AND ".join(conditions) + ")" if conditions else "all:*"
+    logger.info(f"--> arXiv query: {query}")
+
+    client = arxiv.Client()
+    search = arxiv.Search(
+        query=query,
+        max_results=max_results,
+        sort_by=arxiv.SortCriterion.SubmittedDate,
+    )
+    return list(client.results(search))
+
+
+SEARCHERS = {"arxiv": search_arxiv}
+
+
+def resolve_sources(value):
+    if not value or value.strip().lower() == "all":
+        return list(SOURCES)
+    chosen = [s.strip().lower() for s in value.split(",") if s.strip()]
+    unknown = [s for s in chosen if s not in SEARCHERS]
+    if unknown:
+        raise SystemExit(
+            f"Fuentes desconocidas: {unknown}. Opciones: {', '.join(SOURCES)} o all"
+        )
+    return chosen
+
+
+def _dedupe_key(paper):
+    if paper.doi:
+        return "doi:" + paper.doi.lower()
+    title = re.sub(r"[^a-z0-9]+", "", paper.title.lower())
+    return "title:" + title if title else None
+
+
+def collect_papers(sources, keywords, max_results):
+    """Busca en cada fuente elegida y elimina duplicados (por DOI o título)."""
+    seen = set()
+    collected = []
+    for src in sources:
+        try:
+            results = SEARCHERS[src](keywords, max_results)
+        except Exception as e:
+            logger.error(f"[{src}] Error en la búsqueda: {e}")
+            continue
+        logger.info(f"--> [{src}] {len(results)} resultados")
+        for paper in results:
+            key = _dedupe_key(paper)
+            if key and key in seen:
+                continue
+            if key:
+                seen.add(key)
+            collected.append(paper)
+    return collected
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description="Busca, filtra con LLM y descarga artículos (protoV3)."
+    )
+    parser.add_argument(
+        "--sources", default="arxiv",
+        help="Fuentes separadas por coma, o 'all'. Disponibles: " + ", ".join(SOURCES),
+    )
+    parser.add_argument(
+        "--keywords", nargs="+",
+        help="Palabras clave o frases (todas deben aparecer, AND)",
+    )
+    parser.add_argument("--max-results", type=int, default=100,
+                        help="Máximo de resultados por fuente (por defecto 100)")
+    parser.add_argument("--context",
+                        help="Criterio de relevancia para el LLM (por defecto RESEARCH_CONTEXT)")
+    parser.add_argument("--context-file",
+                        help="Fichero de texto con el criterio de relevancia para el LLM")
+    return parser.parse_args()
 
 
 # ==============================================================================
@@ -1183,46 +1324,18 @@ async def evaluate_and_download_paper(
 # FLUJO PRINCIPAL ASÍNCRONO
 # ==============================================================================
 async def main():
+    global RESEARCH_CONTEXT
+    args = parse_args()
+    if args.context_file:
+        with open(args.context_file, encoding="utf-8") as f:
+            RESEARCH_CONTEXT = f.read()
+    elif args.context:
+        RESEARCH_CONTEXT = args.context
+    keywords = args.keywords or DEFAULT_KEYWORDS
+    sources = resolve_sources(args.sources)
 
-    #PARÁMETROS DE BÚSQUEDA EN ARXIV
-    selected_category = "ALL"
-    keywords = ["convolutional codes", "erasure"]
-    search_field = "abs"
-    max_results = 100
-
-    query_parts = []
-    category_code = CATEGORIES.get(selected_category, "")
-    if category_code:
-        query_parts.append(f"cat:{category_code}*")
-
-    search_field_param = (
-        search_field if (search_field and search_field != "all") else "all"
-    )
-    clean_keywords = [kw.strip() for kw in keywords if kw and kw.strip()]
-    if clean_keywords:
-        kw_conditions = []
-        for kw in clean_keywords:
-            if " " in kw and not (kw.startswith('"') and kw.endswith('"')):
-                kw_conditions.append(f'{search_field_param}:"{kw}"')
-            else:
-                kw_conditions.append(f"{search_field_param}:{kw}")
-        query_parts.append("(" + " AND ".join(kw_conditions) + ")")
-
-    query_string = " AND ".join(query_parts) if query_parts else "all:*"
-    logger.info(f"--> Query sent to arXiv: {query_string}\n")
-
-    client = arxiv.Client()
-    search = arxiv.Search(
-        query=query_string,
-        max_results=max_results,
-        sort_by=arxiv.SortCriterion.SubmittedDate,
-    )
-
-    logger.info("--> Querying arXiv and retrieving metadata...")
-    papers = []
-    for i, paper in enumerate(client.results(search), start=1):
-        papers.append(paper)
-        logger.info(f"  [+] ({i}) Retrieved: {paper.title[:50]}...")
+    logger.info(f"--> Fuentes: {', '.join(sources)} | keywords: {keywords}")
+    papers = collect_papers(sources, keywords, args.max_results)
 
     logger.info(
         f"\n✓ Search completed. Total publications found: {len(papers)}\n"
