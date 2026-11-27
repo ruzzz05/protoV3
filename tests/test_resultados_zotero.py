@@ -73,7 +73,7 @@ class Pipeline(unittest.TestCase):
                 "--keywords", "moe", "--name", "prueba"]
         with mock.patch.object(m, "output_dir", out), \
              mock.patch.object(m, "agent", SimpleNamespace(run=fake_run)), \
-             mock.patch.object(m, "load_env_file", lambda: None), \
+             mock.patch.object(m, "load_env", lambda: None), \
              mock.patch.object(sys, "argv", argv), \
              mock.patch.dict(m.SEARCHERS, {
                  "arxiv": lambda k, n: [broken], "springer": lambda k, n: [relevant],
@@ -123,7 +123,7 @@ class Prefilter(unittest.TestCase):
                 "--require", "mixture of experts"]
         with mock.patch.object(m, "output_dir", out), \
              mock.patch.object(m, "agent", SimpleNamespace(run=fake_run)), \
-             mock.patch.object(m, "load_env_file", lambda: None), \
+             mock.patch.object(m, "load_env", lambda: None), \
              mock.patch.object(sys, "argv", argv), \
              mock.patch.dict(m.SEARCHERS, {"springer": lambda k, n: [keep, drop]}):
             asyncio.run(m.main())

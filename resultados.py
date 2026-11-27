@@ -24,6 +24,18 @@ CSV_COLUMNS = [
 ]
 
 
+def project_dir():
+    """Carpeta de .env, arxiv_output1 y la clave de Zotero.
+
+    Dentro de un proyecto con submódulos (la carpeta superior tiene .gitmodules)
+    es esa carpeta superior; si no, la carpeta de estos scripts. Así da igual
+    desde dónde se ejecute.
+    """
+    here = os.path.dirname(os.path.abspath(__file__))
+    parent = os.path.dirname(here)
+    return parent if os.path.isfile(os.path.join(parent, ".gitmodules")) else here
+
+
 def source_label(source):
     return SOURCE_LABELS.get(source, source)
 

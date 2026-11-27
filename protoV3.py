@@ -42,9 +42,15 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# Configuración de directorio de salida
-output_dir = "./arxiv_output1"
-os.makedirs(output_dir, exist_ok=True)
+# Rutas: no dependen de la carpeta desde la que se ejecute.
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+BASE_DIR = resultados.project_dir()
+output_dir = os.path.join(BASE_DIR, "arxiv_output1")
+# Parámetros de la búsqueda (editar este fichero en vez de escribirlos en consola)
+CONFIG_FILE = os.path.join(SCRIPT_DIR, "busqueda.json")
+CONFIG_KEYS = {
+    "nombre", "palabras_clave", "contexto", "filtro_previo", "max_resultados", "zotero",
+}
 
 # Diccionario de Categorías Principales de arXiv
 CATEGORIES = {
@@ -1068,12 +1074,12 @@ def generate_json_metadata(
         "pdf_url": paper.pdf_url,
         "doi": paper.doi if paper.doi else None,
         "local_pdf": (
-            os.path.relpath(pdf_path)
+            os.path.relpath(pdf_path, BASE_DIR)
             if pdf_path and os.path.exists(pdf_path)
             else None
         ),
         "local_source": (
-            os.path.relpath(source_path)
+            os.path.relpath(source_path, BASE_DIR)
             if source_path and os.path.exists(source_path)
             else None
         ),
@@ -1124,6 +1130,7 @@ DEFAULT_KEYWORDS = ["fine-tuning", "large language models", "mixture of experts"
 HTTP_TIMEOUT = 30
 HTTP_HEADERS = {"User-Agent": "protoV3/1.0 (script de busqueda academica)"}
 PAGE_PAUSE = 0.5  # segundos entre peticiones, para respetar los límites de las APIs
+NO_LIMIT = sys.maxsize  # sin --max-results se recogen todos los resultados
 NETWORK_WAITS = (5, 15, 30, 60)  # esperas ante cortes de red o errores 5xx
 
 
@@ -1196,7 +1203,7 @@ def search_arxiv(keywords, max_results):
     client = arxiv.Client()
     search = arxiv.Search(
         query=query,
-        max_results=max_results,
+        max_results=None if max_results >= NO_LIMIT else max_results,
         sort_by=arxiv.SortCriterion.SubmittedDate,
     )
     return list(client.results(search))
@@ -1213,6 +1220,54 @@ def load_env_file(path=".env"):
                 continue
             key, value = line.split("=", 1)
             os.environ.setdefault(key.strip(), value.strip().strip("\"'"))
+
+
+def load_env():
+    """Busca .env en la carpeta actual, la del proyecto y la de los scripts."""
+    for folder in (os.getcwd(), BASE_DIR, SCRIPT_DIR):
+        load_env_file(os.path.join(folder, ".env"))
+
+
+def load_config(path):
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            config = json.load(f)
+    except OSError as e:
+        raise SystemExit(f"No se puede leer la configuración {path}: {e}")
+    except ValueError as e:
+        raise SystemExit(f"{path} no es un JSON válido: {e}")
+    unknown = sorted(set(config) - CONFIG_KEYS)
+    if unknown:
+        raise SystemExit(
+            f"Claves desconocidas en {path}: {', '.join(unknown)}. "
+            f"Válidas: {', '.join(sorted(CONFIG_KEYS))}"
+        )
+    return config
+
+
+def apply_config(args):
+    """Completa con el fichero de configuración lo que no se dio por consola."""
+    path = args.config or CONFIG_FILE
+    if not args.config and not os.path.isfile(path):
+        config = {}
+    else:
+        config = load_config(path)
+    args.name = args.name or config.get("nombre")
+    args.keywords = args.keywords or config.get("palabras_clave")
+    if not args.context and not args.context_file and config.get("contexto"):
+        args.context_file = os.path.normpath(os.path.join(
+            os.path.dirname(os.path.abspath(path)), config["contexto"]
+        ))
+        if not os.path.isfile(args.context_file):
+            raise SystemExit(f"No existe el fichero de contexto {args.context_file}")
+    if args.no_require:
+        args.require = None
+    else:
+        args.require = args.require or config.get("filtro_previo") or None
+    if args.max_results is None:
+        args.max_results = config.get("max_resultados")
+    args.zotero = not args.no_zotero and (args.zotero or bool(config.get("zotero")))
+    return args
 
 
 def _http_json(url, headers=None, body=None, method=None, retries=2):
@@ -1608,8 +1663,8 @@ def parse_args():
         "--keywords", nargs="+",
         help="Palabras clave o frases (todas deben aparecer, AND)",
     )
-    parser.add_argument("--max-results", type=int, default=100,
-                        help="Máximo de resultados por fuente (por defecto 100)")
+    parser.add_argument("--max-results", type=int,
+                        help="Máximo de resultados por fuente (por defecto, sin límite)")
     parser.add_argument("--context",
                         help="Criterio de relevancia para el LLM (por defecto RESEARCH_CONTEXT)")
     parser.add_argument("--context-file",
@@ -1621,6 +1676,12 @@ def parse_args():
     parser.add_argument("--require", nargs="+",
                         help="Filtro previo sin LLM: descarta artículos cuyo título y abstract "
                              "no contengan ninguno de estos términos")
+    parser.add_argument("--config",
+                        help="Fichero JSON con los parámetros (por defecto busqueda.json)")
+    parser.add_argument("--no-zotero", action="store_true",
+                        help="No enviar a Zotero aunque la configuración lo pida")
+    parser.add_argument("--no-require", action="store_true",
+                        help="Sin filtro previo aunque la configuración lo defina")
     return parser.parse_args()
 
 
@@ -1725,7 +1786,7 @@ async def evaluate_and_download_paper(
 # ==============================================================================
 async def main(args=None):
     global RESEARCH_CONTEXT
-    load_env_file()
+    load_env()
     args = args or parse_args()
     if args.context_file:
         with open(args.context_file, encoding="utf-8") as f:
@@ -1737,7 +1798,7 @@ async def main(args=None):
 
     logger.info(f"--> Fuentes: {', '.join(sources)} | keywords: {keywords}")
     status = {}
-    papers = collect_papers(sources, keywords, args.max_results, status=status)
+    papers = collect_papers(sources, keywords, args.max_results or NO_LIMIT, status=status)
 
     logger.info(
         f"\n✓ Search completed. Total publications found: {len(papers)}\n"
@@ -1750,9 +1811,10 @@ async def main(args=None):
         "date": datetime.now().strftime("%Y-%m-%d"),
         "keywords": keywords,
         "sources": sources,
-        "max_results": args.max_results,
+        "max_results": args.max_results or "sin límite",
         "status": status,
-        "context_file": args.context_file,
+        "context_file": (os.path.relpath(args.context_file, BASE_DIR)
+                         if args.context_file else None),
         "require": args.require,
     }
     records = [resultados.new_record(p) for p in papers]
@@ -1815,9 +1877,16 @@ if __name__ == "__main__":
         # python protoV3.py --rechunk [directorio]  -> re-chunkea sin LLM ni descargas
         rechunk_existing(sys.argv[2] if len(sys.argv) > 2 else output_dir)
     else:
-        cli_args = parse_args()
+        cli_args = apply_config(parse_args())
+        print(f"Búsqueda: {cli_args.name or 'sin nombre'}")
+        print(f"  Palabras clave: {', '.join(cli_args.keywords or DEFAULT_KEYWORDS)}")
+        print(f"  Contexto: {cli_args.context_file or cli_args.context or 'el del código'}")
+        print(f"  Filtro previo: {', '.join(cli_args.require or []) or 'ninguno'}")
+        print(f"  Máximo por fuente: {cli_args.max_results or 'sin límite'}")
+        print(f"  Zotero: {'sí' if cli_args.zotero else 'no'}")
+        print(f"  Resultados en: {output_dir}")
         if not cli_args.sources and sys.stdin.isatty():
             # El menú va antes de asyncio.run para que Ctrl+C lo cancele.
-            load_env_file()
+            load_env()
             cli_args.sources = ",".join(choose_sources())
         asyncio.run(main(cli_args))

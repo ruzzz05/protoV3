@@ -23,8 +23,39 @@ pip install -r requirements.txt
 ## Uso
 
 ```powershell
-python protoV3.py                                  # muestra el menú de fuentes; palabras clave y criterio MoE por defecto
-python protoV3.py --sources all --max-results 2000 --require "mixture of expert" "MoE" --zotero
+python protoV3.py
+```
+
+No hace falta nada más: lee los parámetros de [`busqueda.json`](busqueda.json), muestra el [menú de fuentes](#menú-inicial) y busca. Para cambiar de tema o de opciones, edita ese fichero.
+
+```json
+{
+  "nombre": "MoE fine-tuning",
+  "palabras_clave": ["fine-tuning", "large language models", "mixture of experts"],
+  "contexto": "contextos/moe-peft.txt",
+  "filtro_previo": ["mixture of expert", "MoE", "mixture of LoRA expert", "mixture of adapter"],
+  "max_resultados": null,
+  "zotero": true
+}
+```
+
+| Clave | Qué es | Equivale a |
+|---|---|---|
+| `nombre` | Nombre de la búsqueda (carpeta de resultados y colección de Zotero) | `--name` |
+| `palabras_clave` | Todas deben aparecer (AND) | `--keywords` |
+| `contexto` | Fichero con el criterio de relevancia, relativo al JSON. El texto se edita en ese fichero | `--context-file` |
+| `filtro_previo` | Términos del filtro sin LLM; `null` para desactivarlo | `--require` |
+| `max_resultados` | Máximo por fuente; `null` = sin límite | `--max-results` |
+| `zotero` | `true` envía los resultados a Zotero | `--zotero` |
+
+Lo que se escriba en consola tiene prioridad sobre el fichero. `--no-zotero` y `--no-require` desactivan esas opciones, y `--config otro.json` usa otro fichero.
+
+Se puede ejecutar desde cualquier carpeta: `.env`, `arxiv_output1/` y la clave de Zotero se buscan en la carpeta del proyecto (la superior si es un submódulo; si no, la del script).
+
+Con argumentos:
+
+```powershell
+python protoV3.py --sources all --require "mixture of expert" "MoE" --zotero
 python protoV3.py --sources all --keywords "fine-tuning" "large language models" "mixture of experts" --context-file contextos/moe-peft.txt
 python protoV3.py --sources arxiv,ieee --keywords "mixture of experts" --max-results 50
 python protoV3.py --sources all --keywords "mixture of experts" --name "MoE" --zotero
@@ -35,12 +66,14 @@ python protoV3.py --rechunk [directorio]           # regenera chunks_v3.json sin
 | Argumento | Descripción |
 |---|---|
 | `--sources` | `arxiv`, `sciencedirect`, `ieee`, `springer`, varias separadas por coma, o `all`. Sin este argumento aparece el [menú inicial](#menú-inicial); si no hay terminal interactiva se usa `arxiv`. |
-| `--keywords` | Palabras clave o frases; todas deben aparecer (AND). En inglés. Por defecto `fine-tuning`, `large language models`, `mixture of experts`. |
+| `--keywords` | Palabras clave o frases; todas deben aparecer (AND). En inglés. Por defecto las de `busqueda.json`. |
 | `--require` | Filtro previo sin LLM: descarta los artículos cuyo título y abstract no contengan ninguno de estos términos (espacio y guion equivalen, plural opcional). Los artículos sin abstract no se descartan. |
-| `--max-results` | Máximo de resultados por fuente. Por defecto 100. |
-| `--context`, `--context-file` | Criterio de relevancia para el LLM. Si no se da, se usa `RESEARCH_CONTEXT` del código (hay que cambiarlo para cada tema). El valor por defecto es el tema MoE, igual que `contextos/moe-peft.txt`; `contextos/codigos-convolucionales.txt` guarda el tema anterior. |
-| `--name` | Nombre de la búsqueda: carpeta de resultados y colección de Zotero. Por defecto, las palabras clave. |
-| `--zotero` | Al terminar, envía los resultados a Zotero (ver [Zotero](#zotero)). |
+| `--max-results` | Máximo de resultados por fuente. Por defecto **sin límite**: se recogen todos. Con palabras clave amplias pueden ser miles (horas de LLM sin `--require`; Springer básico admite 500 peticiones al día, y Science Direct no pagina más allá de unos 6000: la fuente quedaría marcada como `parcial`). |
+| `--context`, `--context-file` | Criterio de relevancia para el LLM. Por defecto el fichero indicado en `busqueda.json` (`contextos/moe-peft.txt`); sin configuración, `RESEARCH_CONTEXT` del código. `contextos/codigos-convolucionales.txt` guarda el tema anterior. |
+| `--name` | Nombre de la búsqueda: carpeta de resultados y colección de Zotero. Por defecto el de `busqueda.json`; sin él, las palabras clave. |
+| `--zotero`, `--no-zotero` | Enviar o no los resultados a Zotero (ver [Zotero](#zotero)). |
+| `--no-require` | Desactiva el filtro previo. |
+| `--config` | Usa otro fichero de parámetros en lugar de `busqueda.json`. |
 
 ## Menú inicial
 
@@ -91,7 +124,7 @@ Solo arXiv publica el código LaTeX, así que solo arXiv genera chunks. De las d
 
 Necesita [Zotero 10 o posterior](https://www.zotero.org/download/), abierto, con **Ajustes → Avanzadas → Permitir que otras aplicaciones de este equipo se comuniquen con Zotero**. Usa la [API local](https://www.zotero.org/support/dev/web_api/v3/local_api): no hace falta cuenta ni clave de zotero.org.
 
-La primera vez Zotero muestra un diálogo de permiso: elige **Permitir siempre** (Always Allow). La clave local se guarda en `.zotero_key.json` (ignorado por git) en la carpeta desde la que ejecutas.
+La primera vez Zotero muestra un diálogo de permiso: elige **Permitir siempre** (Always Allow). La clave local se guarda en `.zotero_key.json` (ignorado por git) en la carpeta del proyecto.
 
 ```
 protoV3
@@ -107,7 +140,7 @@ Cada artículo lleva etiquetas (`protoV3`, `protoV3:relevante` o `protoV3:rechaz
 
 ## Claves de API
 
-arXiv no necesita clave. Las otras tres sí. Se leen de variables de entorno o de un fichero `.env` en la carpeta desde la que ejecutas (ya está en `.gitignore`; no lo subas):
+arXiv no necesita clave. Las otras tres sí. Se leen de variables de entorno o de un fichero `.env` en la carpeta del proyecto, la actual o la del script (ya está en `.gitignore`; no lo subas):
 
 ```
 ELSEVIER_API_KEY=...
@@ -136,6 +169,7 @@ Usan respuestas simuladas: no necesitan red, claves, LM Studio ni Zotero.
 
 | Fichero | Qué hace |
 |---|---|
+| `busqueda.json` | Parámetros de la búsqueda |
 | `protoV3.py` | Búsqueda, filtro LLM, descarga y chunking |
 | `resultados.py` | Registro por artículo, `resultados.csv`/`.json` y `resumen.md` |
 | `zotero_local.py` | Envío a Zotero por su API local |

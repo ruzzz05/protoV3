@@ -32,7 +32,8 @@ BASE_URL = "http://localhost:23119"
 LIBRARY = "/api/users/0"          # 0 = el usuario local
 ROOT_COLLECTION = "protoV3"
 REJECTED_COLLECTION = "Rechazados"
-KEY_FILE = ".zotero_key.json"     # clave local concedida por Zotero; no se sube a git
+# Clave local concedida por Zotero; no se sube a git.
+KEY_FILE = os.path.join(resultados.project_dir(), ".zotero_key.json")
 BATCH = 50                        # máximo de objetos por petición de escritura
 AUTH_TIMEOUT = 300                # segundos para responder al diálogo de permiso
 

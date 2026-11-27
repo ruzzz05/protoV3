@@ -71,6 +71,33 @@ class Menu(unittest.TestCase):
             m.choose_sources(ask=lambda _: "s", show=lambda _: None)
 
 
+class NoLimit(unittest.TestCase):
+    def test_default_has_no_limit(self):
+        with mock.patch.object(sys, "argv", ["protoV3.py"]):
+            self.assertIsNone(m.parse_args().max_results)
+
+    def test_springer_reads_every_page(self):
+        def page(url, **_):
+            start = int(url.split("&s=")[1].split("&")[0])
+            records = [{"doi": f"10.1/{i}", "title": f"T{i}"}
+                       for i in range(start, min(start + 25, 131))]
+            return {"result": [{"total": "130"}], "records": records}
+
+        with mock.patch.dict(os.environ, {"SPRINGER_API_KEY": "k"}), \
+             mock.patch.object(m, "_http_json", side_effect=page), \
+             mock.patch.object(m, "PAGE_PAUSE", 0):
+            self.assertEqual(len(m.search_springer(KW, m.NO_LIMIT)), 130)
+
+    def test_arxiv_gets_no_max(self):
+        with mock.patch.object(m.arxiv, "Search") as search, \
+             mock.patch.object(m.arxiv, "Client") as client:
+            client.return_value.results.return_value = []
+            m.search_arxiv(KW, m.NO_LIMIT)
+            self.assertIsNone(search.call_args.kwargs["max_results"])
+            m.search_arxiv(KW, 7)
+            self.assertEqual(search.call_args.kwargs["max_results"], 7)
+
+
 class MissingKeys(unittest.TestCase):
     def test_sources_skip_without_key(self):
         with mock.patch.dict(os.environ, {}, clear=True):

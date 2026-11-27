@@ -1,0 +1,8 @@
+{
+  "nombre": "MoE fine-tuning",
+  "palabras_clave": ["fine-tuning", "large language models", "mixture of experts"],
+  "contexto": "contextos/moe-peft.txt",
+  "filtro_previo": ["mixture of expert", "MoE", "mixture of LoRA expert", "mixture of adapter"],
+  "max_resultados": null,
+  "zotero": true
+}
