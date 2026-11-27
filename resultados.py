@@ -47,6 +47,7 @@ def new_record(paper):
         "venue": categories[0] if source != "arxiv" and categories else None,
         "abstract": " ".join((paper.summary or "").split()),
         "relevant": None,
+        "filtered": False,   # descartado por --require sin pasar por el LLM
         "reason": "",
         "pdf_path": None,
         "folder": None,
@@ -76,7 +77,7 @@ def _csv_row(r):
         "año": r["year"] or "",
         "doi": r["doi"] or "",
         "url": r["url"] or "",
-        "relevante": _relevance_text(r["relevant"]),
+        "relevante": "no (filtro)" if r.get("filtered") else _relevance_text(r["relevant"]),
         "motivo": r["reason"],
         "pdf": "si" if r["pdf_path"] else "no",
         "carpeta": r["folder"] or "",
@@ -92,7 +93,9 @@ def source_stats(records, sources):
             "encontrados": len(found),
             "repetidos": sum(1 for r in found if len(r["found_in"]) > 1),
             "relevantes": sum(1 for r in found if r["relevant"] is True),
-            "rechazados": sum(1 for r in found if r["relevant"] is False),
+            "rechazados": sum(1 for r in found
+                              if r["relevant"] is False and not r.get("filtered")),
+            "sin_termino": sum(1 for r in found if r.get("filtered")),
             "sin_evaluar": sum(1 for r in found if r["relevant"] is None),
             "con_pdf": sum(1 for r in found if r["pdf_path"]),
         }
@@ -109,24 +112,37 @@ def summary_markdown(info, records):
         f"- Fecha: {info['date']}",
         f"- Palabras clave: {', '.join(info['keywords'])}",
         f"- Máximo por fuente: {info.get('max_results', '')}",
+    ]
+    require = info.get("require")
+    if info.get("context_file"):
+        lines.append(f"- Criterio de relevancia: `{info['context_file']}`")
+    if require:
+        lines.append(f"- Filtro previo (título o abstract): {', '.join(require)}")
+    extra = " Sin término |" if require else ""
+    lines += [
         "",
         "## Por fuente",
         "",
-        "| Fuente | Encontrados | En varias fuentes | Relevantes | Rechazados | Sin evaluar | Con PDF | Estado |",
-        "|---|---|---|---|---|---|---|---|",
+        "| Fuente | Encontrados | En varias fuentes |" + extra
+        + " Relevantes | Rechazados | Sin evaluar | Con PDF | Estado |",
+        "|" + "---|" * (9 if require else 8),
     ]
     for source in sources:
         s = stats[source]
+        filtered_cell = f" {s['sin_termino']} |" if require else ""
         lines.append(
-            f"| {source_label(source)} | {s['encontrados']} | {s['repetidos']} | "
+            f"| {source_label(source)} | {s['encontrados']} | {s['repetidos']} |{filtered_cell} "
             f"{s['relevantes']} | {s['rechazados']} | {s['sin_evaluar']} | {s['con_pdf']} | "
             f"{status.get(source, 'ok')} |"
         )
-    count = lambda value: sum(1 for r in records if r["relevant"] is value)
+    count = lambda value: sum(1 for r in records
+                              if r["relevant"] is value and not r.get("filtered"))
+    filtered = sum(1 for r in records if r.get("filtered"))
     lines += [
         "",
         f"**Total sin repetidos: {len(records)}**. Relevantes: {count(True)}. "
-        f"Rechazados: {count(False)}. Sin evaluar: {count(None)}.",
+        f"Rechazados por el LLM: {count(False)}. Sin evaluar: {count(None)}."
+        + (f" Descartados por el filtro previo: {filtered}." if require else ""),
         "",
         "## Por año",
         "",

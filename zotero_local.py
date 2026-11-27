@@ -249,9 +249,10 @@ def build_note(parent_key, record, search_name):
 def export_run(run_dir, client=None):
     """Envía a Zotero los artículos evaluados de una búsqueda. Devuelve un recuento."""
     info, records = resultados.load_run(run_dir)
-    evaluated = [r for r in records if r["relevant"] is not None]
+    # Los descartados por el filtro previo (--require) quedan solo en resultados.csv.
+    evaluated = [r for r in records if r["relevant"] is not None and not r.get("filtered")]
     counts = {"nuevos": 0, "ya_estaban": 0, "pdf": 0,
-              "sin_evaluar": len(records) - len(evaluated)}
+              "sin_evaluar": sum(1 for r in records if r["relevant"] is None)}
     if counts["sin_evaluar"]:
         logger.warning(f"[zotero] {counts['sin_evaluar']} artículos sin evaluar no se envían.")
     if not evaluated:

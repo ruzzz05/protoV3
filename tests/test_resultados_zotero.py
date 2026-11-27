@@ -100,6 +100,60 @@ class Pipeline(unittest.TestCase):
         self.assertIn("| 2024 | 0 | 0 | 1 | 1 |", summary)
 
 
+class Prefilter(unittest.TestCase):
+    def test_mentions_any(self):
+        terms = ["mixture of experts", "MoE"]
+        self.assertTrue(m.mentions_any("A Mixture-of-Experts model", terms))
+        self.assertTrue(m.mentions_any("Tuning LoRA-MoE layers", terms))
+        self.assertTrue(m.mentions_any("sparse MoEs for language", terms))
+        self.assertFalse(m.mentions_any("Expert rules for a model of machines", terms))
+        self.assertFalse(m.mentions_any("Amoeba classification", terms))
+
+    def test_require_skips_llm_and_zotero(self):
+        keep = paper("springer", "springer_a", "Mixture of experts tuning")
+        drop = paper("springer", "springer_b", "Stereo matching")
+        asked = []
+
+        async def fake_run(prompt):
+            asked.append(prompt)
+            return SimpleNamespace(output=m.PaperEvaluation(is_relevant=False, reasoning="r"))
+
+        out = tempfile.mkdtemp(prefix="protoV3_req_")
+        argv = ["protoV3.py", "--sources", "springer", "--name", "req",
+                "--require", "mixture of experts"]
+        with mock.patch.object(m, "output_dir", out), \
+             mock.patch.object(m, "agent", SimpleNamespace(run=fake_run)), \
+             mock.patch.object(m, "load_env_file", lambda: None), \
+             mock.patch.object(sys, "argv", argv), \
+             mock.patch.dict(m.SEARCHERS, {"springer": lambda k, n: [keep, drop]}):
+            asyncio.run(m.main())
+
+        self.assertEqual(len(asked), 1)
+        [name] = os.listdir(os.path.join(out, "busquedas"))
+        run_dir = os.path.join(out, "busquedas", name)
+        info, records = resultados.load_run(run_dir)
+        self.assertEqual([r["filtered"] for r in records], [False, True])
+        summary = resultados.summary_markdown(info, records)
+        self.assertIn("| Springer | 2 | 0 | 1 | 0 | 1 | 0 | 0 | ok |", summary)
+        fake = FakeZotero()
+        client = zotero_local.ZoteroClient(
+            transport=fake, key_file=os.path.join(out, "key.json"))
+        counts = zotero_local.export_run(run_dir, client=client)
+        self.assertEqual(counts["nuevos"], 1)
+
+    def test_partial_results_are_kept(self):
+        one = paper("springer", "springer_a", "T")
+
+        def partial(*_):
+            raise m.PartialResults([one], RuntimeError("HTTP 429"))
+
+        status = {}
+        with mock.patch.dict(m.SEARCHERS, {"springer": partial}):
+            out = m.collect_papers(["springer"], ["k"], 5, status=status)
+        self.assertEqual(out, [one])
+        self.assertIn("parcial", status["springer"])
+
+
 class FakeZotero:
     """Imita la parte de la API local que usa zotero_local."""
 

@@ -37,6 +37,40 @@ class SourceSelection(unittest.TestCase):
             m.resolve_sources("foo")
 
 
+class Menu(unittest.TestCase):
+    def test_choices(self):
+        every = ["arxiv", "sciencedirect", "ieee", "springer"]
+        self.assertEqual(m.parse_source_choice("1"), ["arxiv"])
+        self.assertEqual(m.parse_source_choice("1,4"), ["arxiv", "springer"])
+        self.assertEqual(m.parse_source_choice(" 4 2 4 "), ["springer", "sciencedirect"])
+        self.assertEqual(m.parse_source_choice("arxiv, ieee"), ["arxiv", "ieee"])
+        self.assertEqual(m.parse_source_choice("t"), every)
+        self.assertEqual(m.parse_source_choice("Todas"), every)
+
+    def test_invalid_choices(self):
+        for text in ("", "0", "5", "14", "1,x", "t,1"):
+            self.assertIsNone(m.parse_source_choice(text), text)
+
+    def test_menu_asks_again_until_valid(self):
+        answers = iter(["9", "2,3"])
+        shown = []
+        chosen = m.choose_sources(ask=lambda _: next(answers), show=shown.append)
+        self.assertEqual(chosen, ["sciencedirect", "ieee"])
+        self.assertTrue(any("no válida" in line for line in shown))
+
+    def test_menu_shows_missing_keys(self):
+        shown = []
+        with mock.patch.dict(os.environ, {"SPRINGER_API_KEY": "k"}, clear=True):
+            m.choose_sources(ask=lambda _: "1", show=shown.append)
+        text = "\n".join(shown)
+        self.assertIn("FALTA IEEE_API_KEY", text)
+        self.assertIn("clave configurada", text)
+
+    def test_menu_exit(self):
+        with self.assertRaises(SystemExit):
+            m.choose_sources(ask=lambda _: "s", show=lambda _: None)
+
+
 class MissingKeys(unittest.TestCase):
     def test_sources_skip_without_key(self):
         with mock.patch.dict(os.environ, {}, clear=True):
@@ -164,6 +198,43 @@ class ScienceDirect(unittest.TestCase):
              mock.patch.object(m, "PAGE_PAUSE", 0):
             papers = m.search_sciencedirect(KW, 5)
         self.assertEqual(papers[0].summary, "")
+
+
+class Retries(unittest.TestCase):
+    def test_network_failure_is_retried(self):
+        import io
+        import urllib.error
+
+        attempts = []
+
+        def flaky(*_a, **_k):
+            attempts.append(1)
+            if len(attempts) < 3:
+                raise urllib.error.URLError("getaddrinfo failed")
+            return io.BytesIO(b'{"ok": 1}')
+
+        with mock.patch.object(m.urllib.request, "urlopen", side_effect=flaky), \
+             mock.patch.object(m, "NETWORK_WAITS", (0, 0, 0)):
+            self.assertEqual(m._http_json("https://example.invalid/x"), {"ok": 1})
+        self.assertEqual(len(attempts), 3)
+
+    def test_gives_up_after_all_waits(self):
+        import urllib.error
+
+        with mock.patch.object(m.urllib.request, "urlopen",
+                               side_effect=urllib.error.URLError("sin red")), \
+             mock.patch.object(m, "NETWORK_WAITS", (0, 0)):
+            with self.assertRaises(RuntimeError):
+                m._http_json("https://example.invalid/x?apikey=secreto")
+
+    def test_403_is_not_retried(self):
+        import urllib.error
+
+        error = urllib.error.HTTPError("u", 403, "no", {}, None)
+        with mock.patch.object(m.urllib.request, "urlopen", side_effect=error) as opened:
+            with self.assertRaises(RuntimeError):
+                m._http_json("https://example.invalid/x")
+        self.assertEqual(opened.call_count, 1)
 
 
 class Collect(unittest.TestCase):

@@ -1,6 +1,7 @@
 import asyncio
 from datetime import datetime
 import gzip
+import http.client
 import json
 import logging
 import os
@@ -58,13 +59,14 @@ CATEGORIES = {
     "Economics": "econ",
 }
 
-# CONTEXTO DE INVESTIGACIÓN
+# CONTEXTO DE INVESTIGACIÓN (tema actual: ajuste fino de LLMs MoE)
+# Para otro tema: --context / --context-file. Ejemplos en contextos/.
 RESEARCH_CONTEXT = """
-Topic of the review: decoding algorithms for CONVOLUTIONAL CODES over (a) finite fields and (b) rings Z/n (for example Z4 or Z_m), on the ERASURE channel (symbols are lost, their positions are known) and on the ERROR channel (symbols are modified).
+Topic of the review: FINE-TUNING METHODS FOR LARGE LANGUAGE MODELS (LLMs) BASED ON MIXTURE OF EXPERTS (MoE), with emphasis on parameter-efficient fine-tuning (PEFT).
 
-Relevant (is_relevant = True) if the article studies decoding (decoders, Viterbi, trellis decoding, erasure recovery, error-correcting capability tied to decoding) of convolutional codes over finite fields or over rings Z/n, or the adaptation of such decoders from fields to rings. When in doubt, answer True.
+Relevant (is_relevant = True) if the article proposes, analyses or compares methods to fine-tune or adapt an MoE language model, for example: LoRA or adapter variants applied to MoE LLMs, LoRA-MoE and other mixtures of low-rank adapters, tuning only the router or only some experts, expert specialization or load balancing during fine-tuning, instruction tuning or alignment (RLHF, DPO) of MoE LLMs, PEFT methods designed for sparse or expert-based architectures, or comparisons of PEFT methods on MoE models. Also relevant: surveys and benchmarks on PEFT or fine-tuning that include MoE models. When in doubt, answer True.
 
-Not relevant (is_relevant = False) if it only constructs codes without any decoding, deals only with block codes, mentions convolutional codes only in passing, or is unrelated (for example convolutional neural networks).
+Not relevant (is_relevant = False) if it only studies MoE pre-training from scratch, MoE inference or serving systems, hardware acceleration, or quantization and compression without any fine-tuning; if it uses MoE only for non-language models (vision-only, speech-only, reinforcement learning agents); if it studies PEFT only on dense models with no MoE component or discussion; or if it mentions mixture of experts or fine-tuning only in passing.
 """
 
 
@@ -1118,10 +1120,11 @@ SOURCE_KEYS = {
     "ieee": "IEEE_API_KEY",
     "springer": "SPRINGER_API_KEY",
 }
-DEFAULT_KEYWORDS = ["convolutional codes", "erasure"]
+DEFAULT_KEYWORDS = ["fine-tuning", "large language models", "mixture of experts"]
 HTTP_TIMEOUT = 30
 HTTP_HEADERS = {"User-Agent": "protoV3/1.0 (script de busqueda academica)"}
 PAGE_PAUSE = 0.5  # segundos entre peticiones, para respetar los límites de las APIs
+NETWORK_WAITS = (5, 15, 30, 60)  # esperas ante cortes de red o errores 5xx
 
 
 class PaperRecord:
@@ -1144,6 +1147,25 @@ class PaperRecord:
 
     def get_short_id(self):
         return self._id
+
+
+class PartialResults(RuntimeError):
+    """Una fuente falló a mitad de la paginación; conserva lo ya obtenido."""
+
+    def __init__(self, papers, error):
+        super().__init__(f"{error} (se conservan {len(papers)} resultados)")
+        self.papers = papers
+
+
+def mentions_any(text, terms):
+    """True si el texto contiene alguno de los términos (espacio y guion equivalen)."""
+    for term in terms:
+        words = [re.escape(w) for w in re.split(r"[\s-]+", term.strip()) if w]
+        if words and re.search(
+            r"(?<!\w)" + r"[\s-]+".join(words) + r"s?(?!\w)", text, re.IGNORECASE
+        ):
+            return True
+    return False
 
 
 def _make_id(source, raw):
@@ -1202,14 +1224,29 @@ def _http_json(url, headers=None, body=None, method=None, retries=2):
         hdrs["Content-Type"] = "application/json"
     parts = urllib.parse.urlsplit(url)
     label = f"{parts.netloc}{parts.path}"
-    for attempt in range(retries + 1):
+    rate_tries = network_tries = 0
+    while True:
         req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
         try:
             with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
                 return json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as e:
-            if e.code == 429 and attempt < retries:
-                time.sleep(5 * (attempt + 1))
+        except (OSError, http.client.HTTPException) as e:
+            if not isinstance(e, urllib.error.HTTPError):
+                # Corte de red, DNS o tiempo agotado: esperar y reintentar.
+                if network_tries < len(NETWORK_WAITS):
+                    wait = NETWORK_WAITS[network_tries]
+                    network_tries += 1
+                    logger.warning(f"Fallo de red con {parts.netloc}; reintento en {wait} s")
+                    time.sleep(wait)
+                    continue
+                raise RuntimeError(f"Sin conexión con {label}: {e}") from None
+            if e.code == 429 and rate_tries < retries:
+                rate_tries += 1
+                time.sleep(5 * rate_tries)
+                continue
+            if e.code >= 500 and network_tries < len(NETWORK_WAITS):
+                time.sleep(NETWORK_WAITS[network_tries])
+                network_tries += 1
                 continue
             hint = {
                 401: "clave no válida",
@@ -1257,9 +1294,14 @@ def search_ieee(keywords, max_results):
             "sort_order": "desc",
             "apikey": api_key,
         })
-        data = _http_json(
-            f"https://ieeexploreapi.ieee.org/api/v1/search/articles?{params}"
-        )
+        try:
+            data = _http_json(
+                f"https://ieeexploreapi.ieee.org/api/v1/search/articles?{params}"
+            )
+        except Exception as e:
+            if not papers:
+                raise
+            raise PartialResults(papers, e)
         articles = data.get("articles") or []
         if not articles:
             break
@@ -1304,7 +1346,12 @@ def search_springer(keywords, max_results):
             "s": start,
             "api_key": api_key,
         })
-        data = _http_json(f"https://api.springernature.com/meta/v2/json?{params}")
+        try:
+            data = _http_json(f"https://api.springernature.com/meta/v2/json?{params}")
+        except Exception as e:
+            if not papers:
+                raise
+            raise PartialResults(papers, e)
         records = data.get("records") or []
         if not records:
             break
@@ -1367,6 +1414,7 @@ def search_sciencedirect(keywords, max_results):
 
     papers = []
     offset = 0
+    error = None
     while len(papers) < max_results:
         body = {
             "qs": _bool_query(keywords),
@@ -1376,10 +1424,16 @@ def search_sciencedirect(keywords, max_results):
                 "sortBy": "date",
             },
         }
-        data = _http_json(
-            "https://api.elsevier.com/content/search/sciencedirect",
-            headers=headers, body=body, method="PUT",
-        )
+        try:
+            data = _http_json(
+                "https://api.elsevier.com/content/search/sciencedirect",
+                headers=headers, body=body, method="PUT",
+            )
+        except Exception as e:
+            if not papers:
+                raise
+            error = e
+            break
         results = data.get("results") or []
         if not results:
             break
@@ -1404,9 +1458,20 @@ def search_sciencedirect(keywords, max_results):
         time.sleep(PAGE_PAUSE)
 
     papers = papers[:max_results]
-    for p in papers:
+    for n, p in enumerate(papers, start=1):
         p.summary = _sciencedirect_abstract(p.doi, headers)
+        if n % 100 == 0:
+            logger.info(f"[sciencedirect] abstracts {n}/{len(papers)}")
         time.sleep(PAGE_PAUSE)
+    # Segunda pasada para los abstracts que fallaron por problemas puntuales.
+    missing = [p for p in papers if p.doi and not p.summary]
+    if missing and len(missing) < len(papers):
+        logger.info(f"[sciencedirect] Reintentando {len(missing)} abstracts")
+        for p in missing:
+            p.summary = _sciencedirect_abstract(p.doi, headers)
+            time.sleep(PAGE_PAUSE)
+    if error:
+        raise PartialResults(papers, error)
     return papers
 
 
@@ -1416,6 +1481,55 @@ SEARCHERS = {
     "ieee": search_ieee,
     "springer": search_springer,
 }
+
+
+def parse_source_choice(text):
+    """Convierte "1", "1,4", "arxiv springer" o "t" en fuentes; None si no es válido."""
+    tokens = [t for t in re.split(r"[,;\s]+", text.strip().lower()) if t]
+    if not tokens:
+        return None
+    if len(tokens) == 1 and tokens[0] in ("t", "todas", "all"):
+        return list(SOURCES)
+    chosen = []
+    for token in tokens:
+        if token.isdigit() and 1 <= int(token) <= len(SOURCES):
+            source = SOURCES[int(token) - 1]
+        elif token in SOURCES:
+            source = token
+        else:
+            return None
+        if source not in chosen:
+            chosen.append(source)
+    return chosen
+
+
+def choose_sources(ask=input, show=print):
+    """Menú inicial para elegir una, varias o todas las fuentes."""
+    show("\n=== protoV3: ¿dónde quieres buscar? ===\n")
+    for number, source in enumerate(SOURCES, start=1):
+        key = SOURCE_KEYS.get(source)
+        if not key:
+            note = "no necesita clave"
+        elif os.environ.get(key):
+            note = "clave configurada"
+        else:
+            note = f"FALTA {key}"
+        show(f"  {number}) {resultados.source_label(source):<16} {note}")
+    show("  t) Todas")
+    show("  s) Salir\n")
+    while True:
+        try:
+            answer = ask("Elige (por ejemplo 1, o 1,4, o t): ")
+        except (EOFError, KeyboardInterrupt):
+            raise SystemExit("\nCancelado.")
+        if answer.strip().lower() in ("s", "salir"):
+            raise SystemExit("Cancelado.")
+        chosen = parse_source_choice(answer)
+        if chosen:
+            show("Fuentes elegidas: "
+                 + ", ".join(resultados.source_label(s) for s in chosen) + "\n")
+            return chosen
+        show("Opción no válida. Escribe números separados por comas, t o s.")
 
 
 def resolve_sources(value):
@@ -1453,6 +1567,11 @@ def collect_papers(sources, keywords, max_results, status=None):
     for src in sources:
         try:
             results = SEARCHERS[src](keywords, max_results)
+        except PartialResults as e:
+            logger.error(f"[{src}] Búsqueda incompleta: {e}")
+            if status is not None:
+                status[src] = f"parcial: {e}"
+            results = e.papers
         except Exception as e:
             logger.error(f"[{src}] Error en la búsqueda: {e}")
             if status is not None:
@@ -1481,8 +1600,9 @@ def parse_args():
         description="Busca, filtra con LLM y descarga artículos (protoV3)."
     )
     parser.add_argument(
-        "--sources", default="arxiv",
-        help="Fuentes separadas por coma, o 'all'. Disponibles: " + ", ".join(SOURCES),
+        "--sources",
+        help="Fuentes separadas por coma, o 'all'. Disponibles: " + ", ".join(SOURCES)
+             + ". Sin este argumento aparece un menú (si no hay terminal, arxiv).",
     )
     parser.add_argument(
         "--keywords", nargs="+",
@@ -1498,6 +1618,9 @@ def parse_args():
                         help="Nombre de la búsqueda (carpeta de resultados y colección de Zotero)")
     parser.add_argument("--zotero", action="store_true",
                         help="Al terminar, enviar los resultados a Zotero (debe estar abierto)")
+    parser.add_argument("--require", nargs="+",
+                        help="Filtro previo sin LLM: descarta artículos cuyo título y abstract "
+                             "no contengan ninguno de estos términos")
     return parser.parse_args()
 
 
@@ -1600,17 +1723,17 @@ async def evaluate_and_download_paper(
 # ==============================================================================
 # FLUJO PRINCIPAL ASÍNCRONO
 # ==============================================================================
-async def main():
+async def main(args=None):
     global RESEARCH_CONTEXT
     load_env_file()
-    args = parse_args()
+    args = args or parse_args()
     if args.context_file:
         with open(args.context_file, encoding="utf-8") as f:
             RESEARCH_CONTEXT = f.read()
     elif args.context:
         RESEARCH_CONTEXT = args.context
     keywords = args.keywords or DEFAULT_KEYWORDS
-    sources = resolve_sources(args.sources)
+    sources = resolve_sources(args.sources or "arxiv")
 
     logger.info(f"--> Fuentes: {', '.join(sources)} | keywords: {keywords}")
     status = {}
@@ -1629,8 +1752,24 @@ async def main():
         "sources": sources,
         "max_results": args.max_results,
         "status": status,
+        "context_file": args.context_file,
+        "require": args.require,
     }
     records = [resultados.new_record(p) for p in papers]
+    if args.require:
+        terms = ", ".join(args.require)
+        for record in records:
+            # Sin abstract no se puede saber: lo decide el LLM con el título.
+            if record["abstract"] and not mentions_any(
+                f"{record['title']} {record['abstract']}", args.require
+            ):
+                record.update(
+                    relevant=False, filtered=True,
+                    reason=f"Descartado sin LLM: ni título ni abstract mencionan {terms}",
+                )
+    pending = [(p, r) for p, r in zip(papers, records) if not r["filtered"]]
+    logger.info(f"--> {len(pending)} artículos para el LLM, "
+                f"{len(records) - len(pending)} descartados por el filtro previo")
     resultados.save_run(run_dir, info, records)
 
     semaphore = asyncio.Semaphore(4)
@@ -1644,7 +1783,7 @@ async def main():
             semaphore=semaphore,
             target_dir=output_dir,
         )
-        for paper, record in zip(papers, records)
+        for paper, record in pending
     ]
 
     # Se guarda según van llegando, para no perder evaluaciones si se interrumpe.
@@ -1652,6 +1791,7 @@ async def main():
         await task
         if done % 10 == 0:
             resultados.save_run(run_dir, info, records)
+            logger.info(f"--> Progreso: {done}/{len(tasks)} evaluados")
 
     summary = resultados.save_run(run_dir, info, records)
     logger.info(f"\n{summary}")
@@ -1675,4 +1815,9 @@ if __name__ == "__main__":
         # python protoV3.py --rechunk [directorio]  -> re-chunkea sin LLM ni descargas
         rechunk_existing(sys.argv[2] if len(sys.argv) > 2 else output_dir)
     else:
-        asyncio.run(main())
+        cli_args = parse_args()
+        if not cli_args.sources and sys.stdin.isatty():
+            # El menú va antes de asyncio.run para que Ctrl+C lo cancele.
+            load_env_file()
+            cli_args.sources = ",".join(choose_sources())
+        asyncio.run(main(cli_args))

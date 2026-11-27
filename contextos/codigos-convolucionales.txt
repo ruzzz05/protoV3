@@ -1,0 +1,5 @@
+Topic of the review: decoding algorithms for CONVOLUTIONAL CODES over (a) finite fields and (b) rings Z/n (for example Z4 or Z_m), on the ERASURE channel (symbols are lost, their positions are known) and on the ERROR channel (symbols are modified).
+
+Relevant (is_relevant = True) if the article studies decoding (decoders, Viterbi, trellis decoding, erasure recovery, error-correcting capability tied to decoding) of convolutional codes over finite fields or over rings Z/n, or the adaptation of such decoders from fields to rings. When in doubt, answer True.
+
+Not relevant (is_relevant = False) if it only constructs codes without any decoding, deals only with block codes, mentions convolutional codes only in passing, or is unrelated (for example convolutional neural networks).

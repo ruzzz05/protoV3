@@ -23,7 +23,8 @@ pip install -r requirements.txt
 ## Uso
 
 ```powershell
-python protoV3.py                                  # arXiv con las palabras clave por defecto
+python protoV3.py                                  # muestra el menú de fuentes; palabras clave y criterio MoE por defecto
+python protoV3.py --sources all --max-results 2000 --require "mixture of expert" "MoE" --zotero
 python protoV3.py --sources all --keywords "fine-tuning" "large language models" "mixture of experts" --context-file contextos/moe-peft.txt
 python protoV3.py --sources arxiv,ieee --keywords "mixture of experts" --max-results 50
 python protoV3.py --sources all --keywords "mixture of experts" --name "MoE" --zotero
@@ -33,12 +34,32 @@ python protoV3.py --rechunk [directorio]           # regenera chunks_v3.json sin
 
 | Argumento | Descripción |
 |---|---|
-| `--sources` | `arxiv`, `sciencedirect`, `ieee`, `springer`, varias separadas por coma, o `all`. Por defecto `arxiv`. |
-| `--keywords` | Palabras clave o frases; todas deben aparecer (AND). En inglés. |
+| `--sources` | `arxiv`, `sciencedirect`, `ieee`, `springer`, varias separadas por coma, o `all`. Sin este argumento aparece el [menú inicial](#menú-inicial); si no hay terminal interactiva se usa `arxiv`. |
+| `--keywords` | Palabras clave o frases; todas deben aparecer (AND). En inglés. Por defecto `fine-tuning`, `large language models`, `mixture of experts`. |
+| `--require` | Filtro previo sin LLM: descarta los artículos cuyo título y abstract no contengan ninguno de estos términos (espacio y guion equivalen, plural opcional). Los artículos sin abstract no se descartan. |
 | `--max-results` | Máximo de resultados por fuente. Por defecto 100. |
-| `--context`, `--context-file` | Criterio de relevancia para el LLM. Si no se da, se usa `RESEARCH_CONTEXT` del código (hay que cambiarlo para cada tema). En `contextos/` hay ejemplos, como `moe-peft.txt` (ajuste fino de LLMs MoE). |
+| `--context`, `--context-file` | Criterio de relevancia para el LLM. Si no se da, se usa `RESEARCH_CONTEXT` del código (hay que cambiarlo para cada tema). El valor por defecto es el tema MoE, igual que `contextos/moe-peft.txt`; `contextos/codigos-convolucionales.txt` guarda el tema anterior. |
 | `--name` | Nombre de la búsqueda: carpeta de resultados y colección de Zotero. Por defecto, las palabras clave. |
 | `--zotero` | Al terminar, envía los resultados a Zotero (ver [Zotero](#zotero)). |
+
+## Menú inicial
+
+Al ejecutar sin `--sources`:
+
+```
+=== protoV3: ¿dónde quieres buscar? ===
+
+  1) arXiv            no necesita clave
+  2) Science Direct   clave configurada
+  3) IEEE             clave configurada
+  4) Springer         clave configurada
+  t) Todas
+  s) Salir
+
+Elige (por ejemplo 1, o 1,4, o t):
+```
+
+Se puede elegir una fuente (`1`), varias (`1,4` o `1 4`), todas (`t`) o salir (`s`). Si falta una clave, el menú indica cuál. "Clave configurada" solo significa que hay una clave en `.env`, no que el proveedor la haya aprobado. El resto de argumentos (`--keywords`, `--require`, `--zotero`…) se combinan con el menú.
 
 ## Salida
 
@@ -58,6 +79,10 @@ arxiv_output1/
 - `resultados.csv` (separado por `;`, se abre en Excel): fuente, también en, id, título, autores, año, DOI, URL, relevante (`si`, `no`, `sin evaluar`), motivo, PDF y carpeta.
 - Un artículo encontrado en varias fuentes (mismo DOI o título) se evalúa una vez: se guarda en la carpeta de la primera y se anotan las demás en `tambien_en`.
 - "Sin evaluar" significa que el LLM falló (por ejemplo, LM Studio apagado).
+- `no (filtro)` son los descartados por `--require` sin pasar por el LLM. No se envían a Zotero.
+- Ante un corte de red o un error 5xx, las peticiones se reintentan con esperas de 5, 15, 30 y 60 s.
+- Si una fuente falla a mitad de la búsqueda, se conserva lo obtenido y el resumen la marca como `parcial`.
+- Springer y Science Direct buscan en el texto completo y devuelven mucho ruido: conviene usar `--require`. Referencia: en la búsqueda del tema MoE, solo 7 y 8 de los primeros 50 mencionaban MoE en título o abstract.
 - Los artículos que no son de arXiv usan el id `<fuente>_<doi>`. Log en `process_rag_v3.log`.
 
 Solo arXiv publica el código LaTeX, así que solo arXiv genera chunks. De las demás fuentes se guardan metadatos y abstract, y el PDF solo si la fuente da una URL de acceso abierto.
