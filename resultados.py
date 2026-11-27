@@ -20,7 +20,7 @@ SOURCE_LABELS = {
 
 CSV_COLUMNS = [
     "fuente", "tambien_en", "id", "titulo", "autores", "año", "doi", "url",
-    "relevante", "motivo", "pdf", "carpeta",
+    "relevante", "motivo", "pdf", "carpeta", "revisado_antes",
 ]
 
 
@@ -60,6 +60,8 @@ def new_record(paper):
         "abstract": " ".join((paper.summary or "").split()),
         "relevant": None,
         "filtered": False,   # descartado por --require sin pasar por el LLM
+        "reviewed": None,    # fecha del veredicto si viene de una sesión anterior
+        "uid": None,         # identificador en el registro
         "reason": "",
         "pdf_path": None,
         "folder": None,
@@ -93,6 +95,7 @@ def _csv_row(r):
         "motivo": r["reason"],
         "pdf": "si" if r["pdf_path"] else "no",
         "carpeta": r["folder"] or "",
+        "revisado_antes": r.get("reviewed") or "",
     }
 
 
@@ -156,11 +159,13 @@ def summary_markdown(info, records):
     count = lambda value: sum(1 for r in records
                               if r["relevant"] is value and not r.get("filtered"))
     filtered = sum(1 for r in records if r.get("filtered"))
+    reviewed = sum(1 for r in records if r.get("reviewed"))
     lines += [
         "",
         f"**Total sin repetidos: {len(records)}**. Relevantes: {count(True)}. "
         f"Rechazados por el LLM: {count(False)}. Sin evaluar: {count(None)}."
-        + (f" Descartados por el filtro previo: {filtered}." if require else ""),
+        + (f" Descartados por el filtro previo: {filtered}." if require else "")
+        + (f" Ya revisados en sesiones anteriores: {reviewed}." if reviewed else ""),
         "",
         "## Por año",
         "",

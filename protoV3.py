@@ -27,6 +27,7 @@ from pydantic_ai import Agent
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.openai import OpenAIProvider
 
+import registro
 import resultados
 import zotero_local
 
@@ -167,7 +168,8 @@ class PaperEvaluation(BaseModel):
 provider = OpenAIProvider(
     base_url="http://localhost:1234/v1", api_key="lm-studio"
 )
-model = OpenAIChatModel("nvidia/nemotron-3-nano-4b", provider=provider)
+MODEL_NAME = "nvidia/nemotron-3-nano-4b"
+model = OpenAIChatModel(MODEL_NAME, provider=provider)
 agent = Agent(model=model, output_type=PaperEvaluation)
 
 
@@ -1548,6 +1550,15 @@ def _sciencedirect_abstract(doi, headers):
     return re.sub(r"\s+", " ", core.get("dc:description") or "").strip()
 
 
+ABSTRACT_CACHE = None  # registro.Registry mientras dura una ejecución
+
+
+def _remember_abstract(paper):
+    if ABSTRACT_CACHE and paper.summary:
+        ABSTRACT_CACHE.add(doi=paper.doi, title=paper.title, source=paper.source,
+                           source_id=paper.get_short_id(), abstract=paper.summary)
+
+
 def search_sciencedirect(keywords, max_results):
     """Elsevier ScienceDirect Search API v2 (PUT) + abstract por DOI."""
     api_key = _require_key("ELSEVIER_API_KEY", "sciencedirect")
@@ -1605,18 +1616,27 @@ def search_sciencedirect(keywords, max_results):
         time.sleep(PAGE_PAUSE)
 
     papers = papers[:max_results]
+    cached = 0
     for n, p in enumerate(papers, start=1):
+        p.summary = ABSTRACT_CACHE.abstract(p.doi) if ABSTRACT_CACHE else ""
+        if p.summary:
+            cached += 1
+            continue
         ui.status(f"        descargando abstracts {n}/{len(papers)}...")
         p.summary = _sciencedirect_abstract(p.doi, headers)
+        _remember_abstract(p)  # se guarda al momento, por si se interrumpe
         if n % 100 == 0:
             logger.info(f"[sciencedirect] abstracts {n}/{len(papers)}")
         time.sleep(PAGE_PAUSE)
+    if cached:
+        ui.line(f"        {cached} abstracts ya guardados de otras sesiones")
     # Segunda pasada para los abstracts que fallaron por problemas puntuales.
     missing = [p for p in papers if p.doi and not p.summary]
     if missing and len(missing) < len(papers):
         logger.info(f"[sciencedirect] Reintentando {len(missing)} abstracts")
         for p in missing:
             p.summary = _sciencedirect_abstract(p.doi, headers)
+            _remember_abstract(p)
             time.sleep(PAGE_PAUSE)
     if error:
         raise PartialResults(papers, error)
@@ -1793,24 +1813,55 @@ def parse_args():
                         help="Sin filtro previo aunque la configuración lo defina")
     parser.add_argument("--verbose", action="store_true",
                         help="Mostrar también en pantalla el detalle del log")
+    parser.add_argument("--reevaluar", action="store_true",
+                        help="Volver a evaluar con el LLM los artículos ya revisados")
     return parser.parse_args()
 
 
 # ==============================================================================
 # EVALUACIÓN ASÍNCRONA Y PROCESAMIENTO
 # ==============================================================================
+async def download_relevant(paper_obj, record, evaluation, target_dir):
+    """Descarga un artículo relevante en <target_dir>/<fuente>/<id>/ y genera sus chunks."""
+    paper_id = record["id"]
+    source_dir = os.path.join(target_dir, record["source"])
+    pdf_path = await download_pdf(paper_obj, source_dir)
+    source_path = await download_tar(paper_obj, source_dir)
+    folder = os.path.join(source_dir, paper_id.replace("/", "_"))
+    record["folder"] = os.path.abspath(folder)
+    record["pdf_path"] = os.path.abspath(pdf_path) if pdf_path else None
+
+    _, arxiv_id, version = generate_json_metadata(
+        paper_obj,
+        pdf_path=pdf_path,
+        source_path=source_path,
+        evaluation=evaluation,
+        paper_folder=folder,
+    )
+
+    # Generar y guardar chunks semánticos RAG si existe el código LaTeX
+    if source_path:
+        chunks = await asyncio.to_thread(
+            process_latex_source_file, source_path, arxiv_id, version
+        )
+        if chunks:
+            chunks_path = os.path.join(os.path.dirname(source_path), "chunks_v3.json")
+            with open(chunks_path, "w", encoding="utf-8") as f:
+                json.dump(chunks, f, ensure_ascii=False, indent=2)
+            logger.debug(f"[{paper_id}] {len(chunks)} chunks en {chunks_path}")
+
+
 async def evaluate_and_download_paper(
-    paper_obj, record, context, semaphore, target_dir
+    paper_obj, record, context, semaphore, target_dir, on_verdict=None
 ):
     """Evalúa un artículo, lo descarga si es relevante y rellena su registro.
 
-    Los ficheros van a <target_dir>/<fuente>/<id>/.
+    on_verdict(record) se llama en cuanto el LLM decide, antes de descargar.
     """
     async with semaphore:
         paper_id = record["id"]
         title = record["title"]
         abstract = record["abstract"]
-        source_dir = os.path.join(target_dir, record["source"])
 
         evaluation_prompt = f"""
         [RESEARCH CONTEXT]
@@ -1831,45 +1882,10 @@ async def evaluate_and_download_paper(
             if isinstance(evaluation, PaperEvaluation):
                 record["relevant"] = evaluation.is_relevant
                 record["reason"] = evaluation.reasoning
-
-                if evaluation.is_relevant:
-                    if paper_obj:
-                        pdf_path = await download_pdf(paper_obj, source_dir)
-                        source_path = await download_tar(paper_obj, source_dir)
-                        folder = os.path.join(source_dir, paper_id.replace("/", "_"))
-                        record["folder"] = os.path.abspath(folder)
-                        record["pdf_path"] = os.path.abspath(pdf_path) if pdf_path else None
-
-                        _, arxiv_id, version = generate_json_metadata(
-                            paper_obj,
-                            pdf_path=pdf_path,
-                            source_path=source_path,
-                            evaluation=evaluation,
-                            paper_folder=folder,
-                        )
-
-                        # Generar y guardar chunks semánticos RAG si existe el código LaTeX
-                        if source_path:
-                            chunks = await asyncio.to_thread(
-                                process_latex_source_file,
-                                source_path,
-                                arxiv_id,
-                                version,
-                            )
-                            if chunks:
-                                paper_folder = os.path.dirname(source_path)
-                                chunks_path = os.path.join(
-                                    paper_folder, "chunks_v3.json"
-                                )
-                                with open(
-                                    chunks_path, "w", encoding="utf-8"
-                                ) as f:
-                                    json.dump(
-                                        chunks, f, ensure_ascii=False, indent=2
-                                    )
-                                logger.debug(
-                                    f"[{paper_id}] {len(chunks)} chunks en {chunks_path}"
-                                )
+                if on_verdict:
+                    on_verdict(record)
+                if evaluation.is_relevant and paper_obj:
+                    await download_relevant(paper_obj, record, evaluation, target_dir)
             else:
                 record["reason"] = "El LLM no devolvió una evaluación válida"
 
@@ -1885,9 +1901,20 @@ async def evaluate_and_download_paper(
 # FLUJO PRINCIPAL ASÍNCRONO
 # ==============================================================================
 async def main(args=None):
-    global RESEARCH_CONTEXT
+    global ABSTRACT_CACHE
     load_env()
     args = args or parse_args()
+    registry = registro.Registry(os.path.join(output_dir, "registro.sqlite"))
+    ABSTRACT_CACHE = registry
+    try:
+        await run_search(args, registry)
+    finally:
+        ABSTRACT_CACHE = None
+        registry.close()
+
+
+async def run_search(args, registry):
+    global RESEARCH_CONTEXT
     if args.context_file:
         with open(args.context_file, encoding="utf-8") as f:
             RESEARCH_CONTEXT = f.read()
@@ -1898,6 +1925,11 @@ async def main(args=None):
 
     status = {}
     run_start = time.time()
+    imported = registry.import_runs(
+        os.path.join(output_dir, "busquedas"), BASE_DIR, MODEL_NAME
+    )
+    if imported:
+        ui.line(f"Registro: {imported} veredictos recuperados de búsquedas anteriores")
     ui.step(1, "BÚSQUEDA (el LLM aún no trabaja)")
     papers = collect_papers(sources, keywords, args.max_results or NO_LIMIT, status=status)
 
@@ -1927,16 +1959,59 @@ async def main(args=None):
                     relevant=False, filtered=True,
                     reason=f"Descartado sin LLM: ni título ni abstract mencionan {terms}",
                 )
-    pending = [(p, r) for p, r in zip(papers, records) if not r["filtered"]]
+    candidates = [(p, r) for p, r in zip(papers, records) if not r["filtered"]]
+
+    # Registro: lo ya revisado con el mismo criterio y modelo no se vuelve a evaluar.
+    context_id = registro.context_hash(RESEARCH_CONTEXT)
+    info.update(context_hash=context_id, model=MODEL_NAME)
+    pending, missing_files = [], []
+    for paper, record in candidates:
+        record["uid"] = registry.add(
+            doi=record["doi"], title=record["title"], source=record["source"],
+            source_id=record["id"], abstract=record["abstract"])
+        previous = (None if args.reevaluar
+                    else registry.verdict(record["uid"], context_id, MODEL_NAME))
+        if previous is None:
+            pending.append((paper, record))
+            continue
+        record["relevant"], record["reason"], record["reviewed"] = previous
+        if record["relevant"]:
+            folder, pdf_path = registry.files(record["uid"])
+            if folder and os.path.isfile(os.path.join(folder, "metadata.json")):
+                record["folder"], record["pdf_path"] = folder, pdf_path
+            else:
+                missing_files.append((paper, record))
+    reviewed = len(candidates) - len(pending)
+
     resultados.save_run(run_dir, info, records)
-    ui.step(2, "FILTRO PREVIO (sin LLM)")
+    ui.step(2, "FILTRO PREVIO Y REGISTRO (sin LLM)")
     ui.line(f"        {len(records)} artículos sin repetidos")
     if args.require:
-        ui.line(f"        términos: {', '.join(args.require)}")
-        ui.line(f"        {len(records) - len(pending)} descartados, "
-                f"{len(pending)} pasan al LLM")
-    else:
-        ui.line("        sin filtro: todos pasan al LLM")
+        ui.line(f"        términos del filtro: {', '.join(args.require)}")
+        ui.line(f"        {len(records) - len(candidates)} descartados por el filtro")
+    if reviewed:
+        old_yes = sum(1 for _, r in candidates if r["reviewed"] and r["relevant"])
+        ui.line(f"        {reviewed} ya revisados en sesiones anteriores "
+                f"({old_yes} relevantes): no se vuelven a evaluar")
+    ui.line(f"        {len(pending)} nuevos para el LLM")
+
+    if missing_files:
+        ui.line(f"        descargando {len(missing_files)} relevantes ya revisados "
+                "que no tienen ficheros")
+        for number, (paper, record) in enumerate(missing_files, start=1):
+            ui.status(f"        descarga {number}/{len(missing_files)}...")
+            try:
+                await download_relevant(
+                    paper, record,
+                    PaperEvaluation(is_relevant=True, reasoning=record["reason"]),
+                    output_dir)
+                registry.save_files(record["uid"], record["folder"], record["pdf_path"])
+            except Exception as e:
+                logger.error(f"[{record['id']}] Error al descargar: {e}")
+
+    def remember(record):
+        registry.save_verdict(record["uid"], context_id, MODEL_NAME,
+                              record["relevant"], record["reason"])
 
     semaphore = asyncio.Semaphore(4)
     start_time = time.time()
@@ -1948,18 +2023,25 @@ async def main(args=None):
             context=RESEARCH_CONTEXT,
             semaphore=semaphore,
             target_dir=output_dir,
+            on_verdict=remember,
         )
         for paper, record in pending
     ]
 
     total = len(pending)
-    ui.step(3, f"EVALUACIÓN CON EL LLM ({total} artículos; solo se listan los relevantes)")
-    ui.status(f"        0/{total}  esperando las primeras respuestas...")
+    ui.step(3, f"EVALUACIÓN CON EL LLM ({total} artículos nuevos; "
+               "solo se listan los relevantes)")
+    if total:
+        ui.status(f"        0/{total}  esperando las primeras respuestas...")
+    else:
+        ui.line("        nada nuevo que evaluar")
 
     # Se guarda según van llegando, para no perder evaluaciones si se interrumpe.
     yes = no = failed = 0
     for done, task in enumerate(asyncio.as_completed(tasks), start=1):
         record = await task
+        if record["folder"]:
+            registry.save_files(record["uid"], record["folder"], record["pdf_path"])
         verdict = {True: "RELEVANTE", False: "rechazado", None: "SIN EVALUAR"}[
             record["relevant"]]
         # El log guarda una línea por artículo, con el motivo.
@@ -1994,7 +2076,9 @@ async def main(args=None):
     for source, s in resultados.source_stats(records, sources).items():
         ui.line(f"        {resultados.source_label(source):<16}{s['encontrados']:>11}"
                 f"{s['relevantes']:>12}{s['rechazados']:>12}{s['sin_evaluar']:>13}")
-    ui.line(f"        Relevantes sin repetidos: {yes}")
+    relevant = [r for r in records if r["relevant"] is True]
+    ui.line(f"        Relevantes sin repetidos: {len(relevant)} "
+            f"({yes} nuevos en esta sesión)")
     ui.line(f"        {os.path.join(run_dir, 'resultados.csv')}")
     ui.line(f"        {os.path.join(run_dir, 'resumen.md')}")
 
@@ -2043,5 +2127,6 @@ if __name__ == "__main__":
         try:
             asyncio.run(main(cli_args))
         except KeyboardInterrupt:
-            ui.line("\nInterrumpido. Lo evaluado hasta ahora queda en arxiv_output1\\busquedas.")
+            ui.line("\nInterrumpido. Lo revisado queda en el registro: al volver a "
+                    "ejecutar, sigue por donde iba.")
             raise SystemExit(130)

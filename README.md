@@ -75,6 +75,7 @@ python protoV3.py --rechunk [directorio]           # regenera chunks_v3.json sin
 | `--no-require` | Desactiva el filtro previo. |
 | `--config` | Usa otro fichero de parámetros en lugar de `busqueda.json`. |
 | `--verbose` | Muestra en pantalla el detalle del log. |
+| `--reevaluar` | Vuelve a evaluar con el LLM los artículos ya revisados (ver [Varias sesiones](#varias-sesiones)). |
 
 ## Menú inicial
 
@@ -122,6 +123,25 @@ La consola muestra en qué paso va, a qué hora empezó cada uno y la consulta e
 
 `process_rag_v3.log`, en la carpeta del proyecto, sigue el mismo guion con fecha y hora, y añade una línea por artículo evaluado (`[n/total] RELEVANTE | id | título | motivo`) y los errores. Cada ejecución empieza con una línea `NUEVA EJECUCIÓN`. Los mensajes internos de las librerías no se registran salvo avisos y errores. Con `--verbose` se ve todo en pantalla. `resumen.md` incluye también las consultas enviadas.
 
+## Varias sesiones
+
+Una búsqueda grande se puede hacer a trozos: para con `Ctrl+C` y vuelve a ejecutar cuando quieras. El **registro** (`arxiv_output1/registro.sqlite`) recuerda lo hecho y cada dato se guarda en cuanto se obtiene.
+
+| Trabajo | En la siguiente ejecución |
+|---|---|
+| Abstracts de Science Direct | No se vuelven a pedir |
+| Evaluación del LLM | No se repite si el criterio de relevancia y el modelo son los mismos |
+| Artículos "sin evaluar" | Se reintentan |
+| PDF y LaTeX | No se repiten; si faltan los de un relevante ya revisado, se descargan sin usar el LLM |
+| Zotero | No duplica artículos |
+
+- La búsqueda en sí (las consultas a cada fuente) se repite siempre, para ver artículos nuevos. Es rápida salvo la primera vez en Science Direct.
+- Un artículo se reconoce por su DOI o su título, venga de la fuente que venga.
+- Si cambias el texto del contexto (no solo espacios o saltos de línea) o el modelo, se vuelve a evaluar. `--reevaluar` lo fuerza.
+- Al arrancar se recuperan los abstracts y veredictos de las búsquedas ya guardadas en `busquedas/`. Las hechas antes de existir el registro solo aportan veredictos si el fichero de contexto no se ha modificado después.
+- En `resultados.csv`, la columna `revisado_antes` indica la fecha del veredicto reutilizado.
+- Borrar `arxiv_output1/` borra también el registro.
+
 ## Salida
 
 ```
@@ -130,6 +150,7 @@ arxiv_output1/
 ├── springer/<id>/         metadata.json y, si es abierto, document.pdf
 ├── sciencedirect/<id>/
 ├── ieee/<id>/
+├── registro.sqlite        artículos ya revisados (ver Varias sesiones)
 └── busquedas/<fecha_hora>_<nombre>/
     ├── resultados.csv     todos los encontrados, también los rechazados
     ├── resultados.json    los mismos datos completos
@@ -201,6 +222,7 @@ Usan respuestas simuladas: no necesitan red, claves, LM Studio ni Zotero.
 | `protoV3.py` | Búsqueda, filtro LLM, descarga y chunking |
 | `resultados.py` | Registro por artículo, `resultados.csv`/`.json` y `resumen.md` |
 | `zotero_local.py` | Envío a Zotero por su API local |
+| `registro.py` | Registro SQLite de artículos ya revisados |
 
 ## Configuración
 
