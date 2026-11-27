@@ -1,5 +1,6 @@
 # Claves de API: nunca se suben
 .env
+.zotero_key.json
 
 # Entorno, salida y caché
 .venv/

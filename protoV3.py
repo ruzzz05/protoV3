@@ -1,5 +1,4 @@
 import asyncio
-import csv
 from datetime import datetime
 import gzip
 import json
@@ -21,6 +20,9 @@ from pydantic import BaseModel, Field
 from pydantic_ai import Agent
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.openai import OpenAIProvider
+
+import resultados
+import zotero_local
 
 # Configuración del bucle de eventos para evitar fallos de cierre en Windows
 if sys.platform == "win32":
@@ -951,11 +953,11 @@ def rechunk_existing(root_dir: str) -> None:
     """Regenera chunks_v3.json de todos los source.tar.gz ya descargados (sin LLM)."""
     from collections import Counter
 
-    for name in sorted(os.listdir(root_dir)):
-        folder = os.path.join(root_dir, name)
+    # Recorre subcarpetas: <raíz>/<id>/ (antiguo) y <raíz>/<fuente>/<id>/
+    folders = sorted(d for d, _, files in os.walk(root_dir) if "source.tar.gz" in files)
+    for folder in folders:
+        name = os.path.basename(folder)
         src = os.path.join(folder, "source.tar.gz")
-        if not os.path.isfile(src):
-            continue
         m = re.match(r"^(.+?)(v\d+)?$", name)
         arxiv_id, version = m.group(1), (m.group(2) or "v1")
         chunks = process_latex_source_file(src, arxiv_id, version)
@@ -1003,6 +1005,7 @@ def _download_tar_sync(paper, target_dir):
     source_url = paper.entry_id.replace("/abs/", "/src/")
     paper_folder = os.path.join(target_dir, paper_id)
     source_path = os.path.join(paper_folder, "source.tar.gz")
+    os.makedirs(paper_folder, exist_ok=True)
 
     if not os.path.exists(source_path):
         try:
@@ -1027,12 +1030,15 @@ def generate_json_metadata(
     pdf_path: str | None = None,
     source_path: str | None = None,
     evaluation: PaperEvaluation | None = None,
+    paper_folder: str | None = None,
 ):
-    paper_folder = (
-        os.path.dirname(pdf_path)
-        if pdf_path
-        else (os.path.dirname(source_path) if source_path else ".")
-    )
+    if paper_folder is None:
+        paper_folder = (
+            os.path.dirname(pdf_path)
+            if pdf_path
+            else (os.path.dirname(source_path) if source_path else ".")
+        )
+    os.makedirs(paper_folder, exist_ok=True)
     raw_id = paper.get_short_id()
 
     match = re.match(r"^(.+?)(v\d+)?$", raw_id)
@@ -1070,6 +1076,7 @@ def generate_json_metadata(
             else None
         ),
         "source": getattr(paper, "source", "arxiv"),
+        "found_in": getattr(paper, "found_in", None) or [getattr(paper, "source", "arxiv")],
         "language": "en",
         "ingested_at": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
         "llm_evaluation": (
@@ -1090,26 +1097,6 @@ def generate_json_metadata(
     return json_path, arxiv_id, version
 
 
-def save_metadata_csv(papers, target_dir):
-    csv_filename = "output1.csv"
-    csv_path = os.path.join(target_dir, csv_filename)
-
-    with open(csv_path, mode="w", newline="", encoding="utf-8") as file:
-        writer = csv.writer(file)
-        writer.writerow(["id", "title", "abstract"])
-
-        for paper in papers:
-            paper_id = paper.get_short_id()
-            title = paper.title.replace("\n", " ").strip()
-            abstract = paper.summary.replace("\n", " ").strip()
-            writer.writerow([paper_id, title, abstract])
-
-    logger.info(
-        f"  ✓ CSV generated successfully: '{csv_path}' ({len(papers)} records)"
-    )
-    return csv_path
-
-
 # ==============================================================================
 # FUENTES DE BÚSQUEDA
 # ==============================================================================
@@ -1126,6 +1113,11 @@ def save_metadata_csv(papers, target_dir):
 #   SPRINGER_API_KEY    Springer Nature https://dev.springernature.com
 # ==============================================================================
 SOURCES = ("arxiv", "sciencedirect", "ieee", "springer")
+SOURCE_KEYS = {
+    "sciencedirect": "ELSEVIER_API_KEY",
+    "ieee": "IEEE_API_KEY",
+    "springer": "SPRINGER_API_KEY",
+}
 DEFAULT_KEYWORDS = ["convolutional codes", "erasure"]
 HTTP_TIMEOUT = 30
 HTTP_HEADERS = {"User-Agent": "protoV3/1.0 (script de busqueda academica)"}
@@ -1438,31 +1430,49 @@ def resolve_sources(value):
     return chosen
 
 
-def _dedupe_key(paper):
+def _dedupe_keys(paper):
+    """Claves por las que dos resultados se consideran el mismo artículo."""
+    keys = []
     if paper.doi:
-        return "doi:" + paper.doi.lower()
+        keys.append("doi:" + paper.doi.lower())
     title = re.sub(r"[^a-z0-9]+", "", paper.title.lower())
-    return "title:" + title if title else None
+    if title:
+        keys.append("title:" + title)
+    return keys
 
 
-def collect_papers(sources, keywords, max_results):
-    """Busca en cada fuente elegida y elimina duplicados (por DOI o título)."""
-    seen = set()
+def collect_papers(sources, keywords, max_results, status=None):
+    """Busca en cada fuente elegida y une los repetidos (por DOI o título).
+
+    Cada artículo devuelto lleva `found_in`: las fuentes donde apareció; la primera
+    es la que se usa para guardarlo. Si se pasa `status`, se anota por fuente si
+    la búsqueda fue bien, falló o se omitió por falta de clave.
+    """
+    seen = {}
     collected = []
     for src in sources:
         try:
             results = SEARCHERS[src](keywords, max_results)
         except Exception as e:
             logger.error(f"[{src}] Error en la búsqueda: {e}")
+            if status is not None:
+                status[src] = f"error: {e}"
             continue
         logger.info(f"--> [{src}] {len(results)} resultados")
+        key_name = SOURCE_KEYS.get(src)
+        if status is not None and not results and key_name and not os.environ.get(key_name):
+            status[src] = f"omitida: falta {key_name}"
         for paper in results:
-            key = _dedupe_key(paper)
-            if key and key in seen:
-                continue
-            if key:
-                seen.add(key)
-            collected.append(paper)
+            keys = _dedupe_keys(paper)
+            original = next((seen[k] for k in keys if k in seen), None)
+            if original is not None:
+                if src not in original.found_in:
+                    original.found_in.append(src)
+            else:
+                paper.found_in = [src]
+                collected.append(paper)
+            for k in keys:
+                seen.setdefault(k, original if original is not None else paper)
     return collected
 
 
@@ -1484,6 +1494,10 @@ def parse_args():
                         help="Criterio de relevancia para el LLM (por defecto RESEARCH_CONTEXT)")
     parser.add_argument("--context-file",
                         help="Fichero de texto con el criterio de relevancia para el LLM")
+    parser.add_argument("--name",
+                        help="Nombre de la búsqueda (carpeta de resultados y colección de Zotero)")
+    parser.add_argument("--zotero", action="store_true",
+                        help="Al terminar, enviar los resultados a Zotero (debe estar abierto)")
     return parser.parse_args()
 
 
@@ -1491,12 +1505,17 @@ def parse_args():
 # EVALUACIÓN ASÍNCRONA Y PROCESAMIENTO
 # ==============================================================================
 async def evaluate_and_download_paper(
-    row, paper_obj, context, semaphore, target_dir
+    paper_obj, record, context, semaphore, target_dir
 ):
+    """Evalúa un artículo, lo descarga si es relevante y rellena su registro.
+
+    Los ficheros van a <target_dir>/<fuente>/<id>/.
+    """
     async with semaphore:
-        paper_id = row["id"]
-        title = row["title"]
-        abstract = row["abstract"]
+        paper_id = record["id"]
+        title = record["title"]
+        abstract = record["abstract"]
+        source_dir = os.path.join(target_dir, record["source"])
 
         evaluation_prompt = f"""
         [RESEARCH CONTEXT]
@@ -1521,18 +1540,24 @@ async def evaluate_and_download_paper(
                     f"[{paper_id}] LLM Decision -> Relevant: {evaluation.is_relevant}"
                 )
                 logger.info(f"[{paper_id}] LLM Reason: {evaluation.reasoning}")
+                record["relevant"] = evaluation.is_relevant
+                record["reason"] = evaluation.reasoning
 
                 if evaluation.is_relevant:
                     logger.info(f"[{paper_id}] RELEVANT: {title[:50]}...")
                     if paper_obj:
-                        pdf_path = await download_pdf(paper_obj, target_dir)
-                        source_path = await download_tar(paper_obj, target_dir)
+                        pdf_path = await download_pdf(paper_obj, source_dir)
+                        source_path = await download_tar(paper_obj, source_dir)
+                        folder = os.path.join(source_dir, paper_id.replace("/", "_"))
+                        record["folder"] = os.path.abspath(folder)
+                        record["pdf_path"] = os.path.abspath(pdf_path) if pdf_path else None
 
                         _, arxiv_id, version = generate_json_metadata(
                             paper_obj,
                             pdf_path=pdf_path,
                             source_path=source_path,
                             evaluation=evaluation,
+                            paper_folder=folder,
                         )
 
                         # Generar y guardar chunks semánticos RAG si existe el código LaTeX
@@ -1561,9 +1586,15 @@ async def evaluate_and_download_paper(
                     logger.info(
                         f"[{paper_id}] Not relevant. Skipping download."
                     )
+            else:
+                record["reason"] = "El LLM no devolvió una evaluación válida"
 
         except Exception as e:
             logger.error(f"[{paper_id}] Error during evaluation: {e}")
+            if record["relevant"] is None:
+                record["reason"] = f"Error: {e}"
+
+    return record
 
 
 # ==============================================================================
@@ -1582,35 +1613,56 @@ async def main():
     sources = resolve_sources(args.sources)
 
     logger.info(f"--> Fuentes: {', '.join(sources)} | keywords: {keywords}")
-    papers = collect_papers(sources, keywords, args.max_results)
+    status = {}
+    papers = collect_papers(sources, keywords, args.max_results, status=status)
 
     logger.info(
         f"\n✓ Search completed. Total publications found: {len(papers)}\n"
     )
 
-    save_metadata_csv(papers, output_dir)
-
-    csv_file = os.path.join(output_dir, "output1.csv")
-    papers_dict = {p.get_short_id(): p for p in papers}
-
-    with open(csv_file, mode="r", encoding="utf-8") as file:
-        reader = list(csv.DictReader(file))
+    name = args.name or " ".join(keywords)
+    run_dir = resultados.make_run_dir(output_dir, name)
+    info = {
+        "name": name,
+        "date": datetime.now().strftime("%Y-%m-%d"),
+        "keywords": keywords,
+        "sources": sources,
+        "max_results": args.max_results,
+        "status": status,
+    }
+    records = [resultados.new_record(p) for p in papers]
+    resultados.save_run(run_dir, info, records)
 
     semaphore = asyncio.Semaphore(4)
     start_time = time.time()
 
     tasks = [
         evaluate_and_download_paper(
-            row=row,
-            paper_obj=papers_dict.get(row["id"]),
+            paper_obj=paper,
+            record=record,
             context=RESEARCH_CONTEXT,
             semaphore=semaphore,
             target_dir=output_dir,
         )
-        for row in reader
+        for paper, record in zip(papers, records)
     ]
 
-    await asyncio.gather(*tasks)
+    # Se guarda según van llegando, para no perder evaluaciones si se interrumpe.
+    for done, task in enumerate(asyncio.as_completed(tasks), start=1):
+        await task
+        if done % 10 == 0:
+            resultados.save_run(run_dir, info, records)
+
+    summary = resultados.save_run(run_dir, info, records)
+    logger.info(f"\n{summary}")
+    logger.info(f"Resultados en: {run_dir}")
+
+    if args.zotero:
+        try:
+            zotero_local.export_run(run_dir)
+        except zotero_local.ZoteroError as e:
+            logger.error(f"[zotero] {e}")
+            logger.error(f"[zotero] Para reintentarlo: python zotero_local.py \"{run_dir}\"")
 
     total_time = time.time() - start_time
     minutes, seconds = divmod(total_time, 60)

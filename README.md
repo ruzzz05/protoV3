@@ -1,6 +1,6 @@
-# protoV3 — búsqueda, descarga y chunking de artículos arXiv
+# protoV3 — búsqueda, descarga y chunking de artículos científicos
 
-`protoV3.py` busca artículos en arXiv, usa un LLM local (LM Studio) para decidir cuáles son relevantes para un tema, descarga su PDF y su código fuente LaTeX, y trocea el LaTeX en chunks semánticos listos para RAG (`chunks_v3.json`).
+`protoV3.py` busca artículos en arXiv, Science Direct, IEEE Xplore y Springer Nature, usa un LLM local (LM Studio) para decidir cuáles son relevantes para un tema, los organiza por fuente (y opcionalmente en Zotero), descarga el PDF disponible y, en arXiv, el código LaTeX, que trocea en chunks semánticos listos para RAG (`chunks_v3.json`).
 
 Es un módulo independiente: no necesita protoRag. Su salida (`arxiv_output1/`) es la entrada de [protoRag](https://github.com/ruzzz05/protoRag).
 
@@ -8,7 +8,9 @@ Es un módulo independiente: no necesita protoRag. Su salida (`arxiv_output1/`) 
 
 - Python 3.11 o superior (probado con 3.13).
 - LM Studio con el modelo `nvidia/nemotron-3-nano-4b` cargado y el servidor en `http://localhost:1234`.
-- Conexión a internet (arXiv).
+- Conexión a internet (arXiv y, si se usan, Science Direct, IEEE y Springer).
+- Claves de API para las tres últimas (ver [Claves de API](#claves-de-api)).
+- Opcional: Zotero 10 o posterior (ver [Zotero](#zotero)).
 
 ## Instalación
 
@@ -24,6 +26,8 @@ pip install -r requirements.txt
 python protoV3.py                                  # arXiv con las palabras clave por defecto
 python protoV3.py --sources all --keywords "fine-tuning" "large language models" "mixture of experts" --context-file contextos/moe-peft.txt
 python protoV3.py --sources arxiv,ieee --keywords "mixture of experts" --max-results 50
+python protoV3.py --sources all --keywords "mixture of experts" --name "MoE" --zotero
+python zotero_local.py arxiv_output1\busquedas\<carpeta>  # enviar a Zotero una búsqueda ya hecha
 python protoV3.py --rechunk [directorio]           # regenera chunks_v3.json sin LLM ni descargas (por defecto ./arxiv_output1)
 ```
 
@@ -33,10 +37,48 @@ python protoV3.py --rechunk [directorio]           # regenera chunks_v3.json sin
 | `--keywords` | Palabras clave o frases; todas deben aparecer (AND). En inglés. |
 | `--max-results` | Máximo de resultados por fuente. Por defecto 100. |
 | `--context`, `--context-file` | Criterio de relevancia para el LLM. Si no se da, se usa `RESEARCH_CONTEXT` del código (hay que cambiarlo para cada tema). En `contextos/` hay ejemplos, como `moe-peft.txt` (ajuste fino de LLMs MoE). |
+| `--name` | Nombre de la búsqueda: carpeta de resultados y colección de Zotero. Por defecto, las palabras clave. |
+| `--zotero` | Al terminar, envía los resultados a Zotero (ver [Zotero](#zotero)). |
 
-Salida en `./arxiv_output1/<id>/`: `metadata.json` (con el campo `source`), `document.pdf` si hay PDF abierto, y para arXiv también `source.tar.gz` y `chunks_v3.json`. Log en `process_rag_v3.log`. Los artículos que no son de arXiv se guardan con id `<fuente>_<doi>`.
+## Salida
+
+```
+arxiv_output1/
+├── arxiv/<id>/            metadata.json, document.pdf, source.tar.gz, chunks_v3.json
+├── springer/<id>/         metadata.json y, si es abierto, document.pdf
+├── sciencedirect/<id>/
+├── ieee/<id>/
+└── busquedas/<fecha_hora>_<nombre>/
+    ├── resultados.csv     todos los encontrados, también los rechazados
+    ├── resultados.json    los mismos datos completos
+    └── resumen.md         totales por fuente y por año
+```
+
+- Solo los artículos **relevantes** tienen carpeta. Los rechazados quedan en `resultados.csv` con el motivo del LLM.
+- `resultados.csv` (separado por `;`, se abre en Excel): fuente, también en, id, título, autores, año, DOI, URL, relevante (`si`, `no`, `sin evaluar`), motivo, PDF y carpeta.
+- Un artículo encontrado en varias fuentes (mismo DOI o título) se evalúa una vez: se guarda en la carpeta de la primera y se anotan las demás en `tambien_en`.
+- "Sin evaluar" significa que el LLM falló (por ejemplo, LM Studio apagado).
+- Los artículos que no son de arXiv usan el id `<fuente>_<doi>`. Log en `process_rag_v3.log`.
 
 Solo arXiv publica el código LaTeX, así que solo arXiv genera chunks. De las demás fuentes se guardan metadatos y abstract, y el PDF solo si la fuente da una URL de acceso abierto.
+
+## Zotero
+
+Necesita [Zotero 10 o posterior](https://www.zotero.org/download/), abierto, con **Ajustes → Avanzadas → Permitir que otras aplicaciones de este equipo se comuniquen con Zotero**. Usa la [API local](https://www.zotero.org/support/dev/web_api/v3/local_api): no hace falta cuenta ni clave de zotero.org.
+
+La primera vez Zotero muestra un diálogo de permiso: elige **Permitir siempre** (Always Allow). La clave local se guarda en `.zotero_key.json` (ignorado por git) en la carpeta desde la que ejecutas.
+
+```
+protoV3
+└── <fecha> <nombre>
+    ├── arXiv
+    ├── Science Direct
+    ├── IEEE
+    ├── Springer
+    └── Rechazados
+```
+
+Cada artículo lleva etiquetas (`protoV3`, `protoV3:relevante` o `protoV3:rechazado`, `fuente:<fuente>`), una nota con el motivo del LLM y su PDF si se descargó. Si un artículo ya está en la biblioteca no se duplica: se añade a las colecciones nuevas. Los artículos sin evaluar no se envían. Si Zotero está cerrado, la búsqueda se guarda igual y puedes enviarla después con `python zotero_local.py <carpeta>`.
 
 ## Claves de API
 
@@ -63,11 +105,19 @@ Si falta una clave, esa fuente se omite con un aviso y las demás siguen.
 python -m unittest discover -s tests -v
 ```
 
-Usan respuestas simuladas: no necesitan red ni claves.
+Usan respuestas simuladas: no necesitan red, claves, LM Studio ni Zotero.
+
+## Ficheros
+
+| Fichero | Qué hace |
+|---|---|
+| `protoV3.py` | Búsqueda, filtro LLM, descarga y chunking |
+| `resultados.py` | Registro por artículo, `resultados.csv`/`.json` y `resumen.md` |
+| `zotero_local.py` | Envío a Zotero por su API local |
 
 ## Configuración
 
-Todo está en `protoV3.py`:
+En `protoV3.py`:
 
 | Qué | Dónde | Descripción |
 |---|---|---|
