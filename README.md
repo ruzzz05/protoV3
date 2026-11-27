@@ -159,7 +159,7 @@ arxiv_output1/
 
 - Solo los artículos **relevantes** tienen carpeta. Los rechazados quedan en `resultados.csv` con el motivo del LLM.
 - `resultados.csv` (separado por `;`, se abre en Excel): fuente, también en, id, título, autores, año, DOI, URL, relevante (`si`, `no`, `sin evaluar`), motivo, PDF y carpeta.
-- Un artículo encontrado en varias fuentes (mismo DOI o título) se evalúa una vez: se guarda en la carpeta de la primera y se anotan las demás en `tambien_en`.
+- Un artículo encontrado en varias fuentes (mismo DOI o título) se evalúa una vez: se guarda en la carpeta de la primera y se anotan las demás en `tambien_en`. El título se compara sin mayúsculas, espacios ni puntuación; `&` y `and` no se igualan. Los repetidos dentro de una misma fuente también se unen, pero no se cuentan.
 - "Sin evaluar" significa que el LLM falló (por ejemplo, LM Studio apagado).
 - `no (filtro)` son los descartados por `--require` sin pasar por el LLM. No se envían a Zotero.
 - Ante un corte de red o un error 5xx, las peticiones se reintentan con esperas de 5, 15, 30 y 60 s.
