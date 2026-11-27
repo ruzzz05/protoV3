@@ -74,6 +74,7 @@ python protoV3.py --rechunk [directorio]           # regenera chunks_v3.json sin
 | `--zotero`, `--no-zotero` | Enviar o no los resultados a Zotero (ver [Zotero](#zotero)). |
 | `--no-require` | Desactiva el filtro previo. |
 | `--config` | Usa otro fichero de parámetros en lugar de `busqueda.json`. |
+| `--verbose` | Muestra en pantalla el detalle del log. |
 
 ## Menú inicial
 
@@ -93,6 +94,33 @@ Elige (por ejemplo 1, o 1,4, o t):
 ```
 
 Se puede elegir una fuente (`1`), varias (`1,4` o `1 4`), todas (`t`) o salir (`s`). Si falta una clave, el menú indica cuál. "Clave configurada" solo significa que hay una clave en `.env`, no que el proveedor la haya aprobado. El resto de argumentos (`--keywords`, `--require`, `--zotero`…) se combinan con el menú.
+
+## En pantalla
+
+La consola muestra en qué paso va, a qué hora empezó cada uno y la consulta exacta enviada a cada fuente:
+
+```
+[10:29:43] PASO 1/4 · BÚSQUEDA (el LLM aún no trabaja)
+
+  (1/4) arXiv
+        consulta: search_query=(abs:fine-tuning AND abs:"large language models" AND abs:"mixture of experts")
+        196 resultados en 4 s
+
+  (2/4) Science Direct
+        consulta: qs=fine-tuning AND "large language models" AND "mixture of experts"
+        descargando abstracts 300/1087...
+
+[10:48:10] PASO 2/4 · FILTRO PREVIO (sin LLM)
+[10:48:11] PASO 3/4 · EVALUACIÓN CON EL LLM (500 artículos; solo se listan los relevantes)
+  + [3/500] LoRA for mixture of experts LLMs  [arXiv]
+        12/500 (2 %) · relevantes 5 · rechazados 7 · quedan ~60 min
+
+[11:50:02] PASO 4/4 · RESULTADOS
+```
+
+(Cifras ilustrativas.) La línea de progreso se reescribe en el sitio. `Ctrl+C` detiene la búsqueda.
+
+`process_rag_v3.log`, en la carpeta del proyecto, sigue el mismo guion con fecha y hora, y añade una línea por artículo evaluado (`[n/total] RELEVANTE | id | título | motivo`) y los errores. Cada ejecución empieza con una línea `NUEVA EJECUCIÓN`. Los mensajes internos de las librerías no se registran salvo avisos y errores. Con `--verbose` se ve todo en pantalla. `resumen.md` incluye también las consultas enviadas.
 
 ## Salida
 
@@ -116,7 +144,7 @@ arxiv_output1/
 - Ante un corte de red o un error 5xx, las peticiones se reintentan con esperas de 5, 15, 30 y 60 s.
 - Si una fuente falla a mitad de la búsqueda, se conserva lo obtenido y el resumen la marca como `parcial`.
 - Springer y Science Direct buscan en el texto completo y devuelven mucho ruido: conviene usar `--require`. Referencia: en la búsqueda del tema MoE, solo 7 y 8 de los primeros 50 mencionaban MoE en título o abstract.
-- Los artículos que no son de arXiv usan el id `<fuente>_<doi>`. Log en `process_rag_v3.log`.
+- Los artículos que no son de arXiv usan el id `<fuente>_<doi>`.
 
 Solo arXiv publica el código LaTeX, así que solo arXiv genera chunks. De las demás fuentes se guardan metadatos y abstract, y el PDF solo si la fuente da una URL de acceso abierto.
 

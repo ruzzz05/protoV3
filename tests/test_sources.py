@@ -71,6 +71,27 @@ class Menu(unittest.TestCase):
             m.choose_sources(ask=lambda _: "s", show=lambda _: None)
 
 
+class Queries(unittest.TestCase):
+    def test_exact_query_per_source(self):
+        kw = ["fine-tuning", "mixture of experts"]
+        self.assertEqual(m.describe_query("arxiv", kw),
+                         'search_query=(abs:fine-tuning AND abs:"mixture of experts")')
+        both = 'fine-tuning AND "mixture of experts"'
+        self.assertEqual(m.describe_query("ieee", kw), f"querytext={both}")
+        self.assertEqual(m.describe_query("springer", kw), f"q={both}")
+        self.assertEqual(m.describe_query("sciencedirect", kw), f"qs={both}")
+
+    def test_search_prints_query_before_results(self):
+        shown = []
+        with mock.patch.object(m.ui, "line", side_effect=lambda t="", **_: shown.append(t)), \
+             mock.patch.dict(m.SEARCHERS, {"springer": lambda k, n: []}), \
+             mock.patch.dict(os.environ, {"SPRINGER_API_KEY": "k"}):
+            m.collect_papers(["springer"], ["mixture of experts"], 5)
+        text = "\n".join(shown)
+        self.assertIn('consulta: q="mixture of experts"', text)
+        self.assertLess(text.index("consulta"), text.index("0 resultados"))
+
+
 class NoLimit(unittest.TestCase):
     def test_default_has_no_limit(self):
         with mock.patch.object(sys, "argv", ["protoV3.py"]):

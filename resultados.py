@@ -131,6 +131,12 @@ def summary_markdown(info, records):
     if require:
         lines.append(f"- Filtro previo (título o abstract): {', '.join(require)}")
     extra = " Sin término |" if require else ""
+    if info.get("queries"):
+        lines += ["", "## Consultas enviadas", ""]
+        for source in sources:
+            lines += [f"{source_label(source)}:", "", "```",
+                      info["queries"].get(source, ""), "```", ""]
+        lines.pop()
     lines += [
         "",
         "## Por fuente",

@@ -9,12 +9,17 @@ import re
 import sys
 import tarfile
 import argparse
+import shutil
+import signal
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
+
+# Sin el anuncio de pydantic-ai al arrancar.
+os.environ.setdefault("PYDANTIC_AI_NO_BANNER", "1")
 
 import arxiv
 from pydantic import BaseModel, Field
@@ -30,17 +35,88 @@ if sys.platform == "win32":
     asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
 
 # ==============================================================================
-# CONFIGURACIÓN DEL SISTEMA DE LOGS
+# LOGS Y PANTALLA
 # ==============================================================================
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-    handlers=[
-        logging.FileHandler("process_rag_v3.log", encoding="utf-8"),
-        logging.StreamHandler(),  # Muestra los logs por consola
-    ],
-)
+# El detalle (cada petición, cada decisión del LLM, errores) va al fichero de log.
+# En pantalla solo se ve el avance. Con --verbose se ve también el detalle.
 logger = logging.getLogger(__name__)
+LOG_NAME = "process_rag_v3.log"
+
+
+NOISY_LOGGERS = ("arxiv", "httpx", "httpcore", "openai", "pydantic_ai")
+
+
+def setup_logging(log_path, verbose=False):
+    formatter = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s",
+                                  datefmt="%Y-%m-%d %H:%M:%S")
+    handlers = [logging.FileHandler(log_path, encoding="utf-8")]
+    if verbose:
+        screen = logging.StreamHandler(sys.stdout)
+        # Lo que ya se pinta en pantalla no se repite.
+        screen.addFilter(lambda record: not getattr(record, "ui", False))
+        handlers.append(screen)
+    for handler in handlers:
+        handler.setFormatter(formatter)
+    logging.basicConfig(level=logging.INFO, handlers=handlers, force=True)
+    for name in NOISY_LOGGERS:  # sus avisos y errores sí se registran
+        logging.getLogger(name).setLevel(logging.INFO if verbose else logging.WARNING)
+    if not verbose:
+        # Los mensajes de Zotero (diálogo de permiso, resumen) sí se muestran.
+        screen = logging.StreamHandler(sys.stdout)
+        screen.setFormatter(logging.Formatter("%(message)s"))
+        logging.getLogger("zotero_local").addHandler(screen)
+
+
+class Consola:
+    """Líneas fijas y una línea de estado que se reescribe en el sitio."""
+
+    def __init__(self, stream=None):
+        self.stream = stream
+        self._width = 0
+
+    @property
+    def out(self):
+        return self.stream or sys.stdout
+
+    def line(self, text="", log=True):
+        self._clear()
+        print(text, file=self.out, flush=True)
+        if log and text.strip():  # el log sigue el mismo guion que la pantalla
+            # El log ya lleva fecha y hora: se quita la de la cabecera.
+            logger.info(re.sub(r"^\[\d\d:\d\d:\d\d\] ", "", text.rstrip()),
+                        extra={"ui": True})
+
+    def step(self, number, title):
+        """Cabecera de un paso, con la hora."""
+        self.line()
+        self.line(f"[{datetime.now():%H:%M:%S}] PASO {number}/4 · {title}")
+
+    def status(self, text):
+        if not getattr(self.out, "isatty", lambda: False)():
+            return  # al redirigir a un fichero no se reescriben líneas
+        text = text[:shutil.get_terminal_size((100, 20)).columns - 1]
+        self.out.write("\r" + text.ljust(self._width))
+        self.out.flush()
+        self._width = len(text)
+
+    def _clear(self):
+        if self._width:
+            self.out.write("\r" + " " * self._width + "\r")
+            self._width = 0
+
+
+ui = Consola()
+
+
+def duration(seconds):
+    minutes, seconds = divmod(int(seconds), 60)
+    return f"{minutes} min {seconds} s" if minutes else f"{seconds} s"
+
+
+def short_error(error):
+    """Mensaje de error sin la URL, para la pantalla."""
+    text = " ".join(str(error).split())
+    return re.sub(r" en \S+\.(com|org)/\S*", ":", text)[:150]
 
 # Rutas: no dependen de la carpeta desde la que se ejecute.
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -994,7 +1070,7 @@ def _download_pdf_sync(paper, target_dir):
     if not os.path.exists(pdf_path):
         try:
             urllib.request.urlretrieve(paper.pdf_url, pdf_path)
-            logger.info(f"  ✓ [{paper_id}] PDF downloaded successfully.")
+            logger.debug(f"[{paper_id}] PDF descargado")
         except Exception as e:
             logger.error(f"  └─ [{paper_id}] Error downloading PDF: {e}")
             return None
@@ -1018,9 +1094,7 @@ def _download_tar_sync(paper, target_dir):
     if not os.path.exists(source_path):
         try:
             urllib.request.urlretrieve(source_url, source_path)
-            logger.info(
-                f"  ✓ [{paper_id}] LaTeX source downloaded successfully."
-            )
+            logger.debug(f"[{paper_id}] fuentes LaTeX descargadas")
         except Exception as e:
             logger.warning(
                 f"  └─ [{paper_id}] Error downloading source tar.gz: {e}"
@@ -1101,7 +1175,7 @@ def generate_json_metadata(
     with open(json_path, mode="w", encoding="utf-8") as f:
         json.dump(metadata, f, ensure_ascii=False, indent=2)
 
-    logger.info(f"  ✓ [{arxiv_id}] Metadata JSON generated at: {json_path}")
+    logger.debug(f"[{arxiv_id}] metadata.json en {json_path}")
     return json_path, arxiv_id, version
 
 
@@ -1190,23 +1264,37 @@ def _parse_date(value):
         return datetime(int(m.group(1)), 1, 1) if m else None
 
 
-def search_arxiv(keywords, max_results):
+def arxiv_query(keywords):
     conditions = []
     for kw in (k.strip() for k in keywords if k and k.strip()):
         if " " in kw and not (kw.startswith('"') and kw.endswith('"')):
             conditions.append(f'abs:"{kw}"')
         else:
             conditions.append(f"abs:{kw}")
-    query = "(" + " AND ".join(conditions) + ")" if conditions else "all:*"
-    logger.info(f"--> arXiv query: {query}")
+    return "(" + " AND ".join(conditions) + ")" if conditions else "all:*"
 
+
+def describe_query(source, keywords):
+    """La consulta exacta que se envía a cada fuente, como parámetro=valor."""
+    if source == "arxiv":
+        return f"search_query={arxiv_query(keywords)}"
+    parameter = {"ieee": "querytext", "springer": "q", "sciencedirect": "qs"}.get(source)
+    return f"{parameter}={_bool_query(keywords)}" if parameter else ""
+
+
+def search_arxiv(keywords, max_results):
+    query = arxiv_query(keywords)
     client = arxiv.Client()
     search = arxiv.Search(
         query=query,
         max_results=None if max_results >= NO_LIMIT else max_results,
         sort_by=arxiv.SortCriterion.SubmittedDate,
     )
-    return list(client.results(search))
+    papers = []
+    for paper in client.results(search):
+        papers.append(paper)
+        ui.status(f"        recogidos {len(papers)}...")
+    return papers
 
 
 def load_env_file(path=".env"):
@@ -1292,6 +1380,7 @@ def _http_json(url, headers=None, body=None, method=None, retries=2):
                     wait = NETWORK_WAITS[network_tries]
                     network_tries += 1
                     logger.warning(f"Fallo de red con {parts.netloc}; reintento en {wait} s")
+                    ui.status(f"        sin conexión con {parts.netloc}; reintento en {wait} s...")
                     time.sleep(wait)
                     continue
                 raise RuntimeError(f"Sin conexión con {label}: {e}") from None
@@ -1381,6 +1470,7 @@ def search_ieee(keywords, max_results):
                 doi=doi,
             ))
         start += len(articles)
+        ui.status(f"        recogidos {len(papers)}...")
         if start > _to_int(data.get("total_records")):
             break
         time.sleep(PAGE_PAUSE)
@@ -1434,6 +1524,7 @@ def search_springer(keywords, max_results):
             ))
         start += len(records)
         total = _to_int(((data.get("result") or [{}])[0]).get("total"))
+        ui.status(f"        recogidos {len(papers)} de {total}...")
         if start > total:
             break
         time.sleep(PAGE_PAUSE)
@@ -1508,12 +1599,14 @@ def search_sciencedirect(keywords, max_results):
                 doi=doi,
             ))
         offset += len(results)
+        ui.status(f"        recogidos {len(papers)} de {_to_int(data.get('resultsFound'))}...")
         if offset >= _to_int(data.get("resultsFound")):
             break
         time.sleep(PAGE_PAUSE)
 
     papers = papers[:max_results]
     for n, p in enumerate(papers, start=1):
+        ui.status(f"        descargando abstracts {n}/{len(papers)}...")
         p.summary = _sciencedirect_abstract(p.doi, headers)
         if n % 100 == 0:
             logger.info(f"[sciencedirect] abstracts {n}/{len(papers)}")
@@ -1619,7 +1712,14 @@ def collect_papers(sources, keywords, max_results, status=None):
     """
     seen = {}
     collected = []
-    for src in sources:
+    for number, src in enumerate(sources, start=1):
+        note = ""
+        label = "       "
+        started = time.time()
+        ui.line()
+        ui.line(f"  ({number}/{len(sources)}) {resultados.source_label(src)}")
+        ui.line(f"        consulta: {describe_query(src, keywords)}")
+        ui.status("        buscando...")
         try:
             results = SEARCHERS[src](keywords, max_results)
         except PartialResults as e:
@@ -1627,15 +1727,24 @@ def collect_papers(sources, keywords, max_results, status=None):
             if status is not None:
                 status[src] = f"parcial: {e}"
             results = e.papers
+            note = f"  (incompleta: {short_error(e)})"
         except Exception as e:
             logger.error(f"[{src}] Error en la búsqueda: {e}")
             if status is not None:
                 status[src] = f"error: {e}"
+            ui.line(f"{label} ERROR: {short_error(e)}")
             continue
-        logger.info(f"--> [{src}] {len(results)} resultados")
         key_name = SOURCE_KEYS.get(src)
-        if status is not None and not results and key_name and not os.environ.get(key_name):
-            status[src] = f"omitida: falta {key_name}"
+        if not results and key_name and not os.environ.get(key_name):
+            if status is not None:
+                status[src] = f"omitida: falta {key_name}"
+            ui.line(f"{label} omitida: falta {key_name}")
+        else:
+            empty = sum(1 for p in results if not (p.summary or "").strip())
+            if empty:
+                note += f"  ({empty} sin abstract)"
+            ui.line(f"{label} {len(results)} resultados en "
+                    f"{duration(time.time() - started)}{note}")
         for paper in results:
             keys = _dedupe_keys(paper)
             original = next((seen[k] for k in keys if k in seen), None)
@@ -1682,6 +1791,8 @@ def parse_args():
                         help="No enviar a Zotero aunque la configuración lo pida")
     parser.add_argument("--no-require", action="store_true",
                         help="Sin filtro previo aunque la configuración lo defina")
+    parser.add_argument("--verbose", action="store_true",
+                        help="Mostrar también en pantalla el detalle del log")
     return parser.parse_args()
 
 
@@ -1711,8 +1822,6 @@ async def evaluate_and_download_paper(
         Abstract: {abstract}
         """
 
-        logger.info(f"[{paper_id}] Evaluating with LLM...")
-
         try:
             result = await agent.run(evaluation_prompt)
             evaluation = getattr(
@@ -1720,15 +1829,10 @@ async def evaluate_and_download_paper(
             )
 
             if isinstance(evaluation, PaperEvaluation):
-                logger.info(
-                    f"[{paper_id}] LLM Decision -> Relevant: {evaluation.is_relevant}"
-                )
-                logger.info(f"[{paper_id}] LLM Reason: {evaluation.reasoning}")
                 record["relevant"] = evaluation.is_relevant
                 record["reason"] = evaluation.reasoning
 
                 if evaluation.is_relevant:
-                    logger.info(f"[{paper_id}] RELEVANT: {title[:50]}...")
                     if paper_obj:
                         pdf_path = await download_pdf(paper_obj, source_dir)
                         source_path = await download_tar(paper_obj, source_dir)
@@ -1763,13 +1867,9 @@ async def evaluate_and_download_paper(
                                     json.dump(
                                         chunks, f, ensure_ascii=False, indent=2
                                     )
-                                logger.info(
-                                    f"  ✓ [{paper_id}] Generated {len(chunks)} RAG chunks at: {chunks_path}"
+                                logger.debug(
+                                    f"[{paper_id}] {len(chunks)} chunks en {chunks_path}"
                                 )
-                else:
-                    logger.info(
-                        f"[{paper_id}] Not relevant. Skipping download."
-                    )
             else:
                 record["reason"] = "El LLM no devolvió una evaluación válida"
 
@@ -1796,13 +1896,10 @@ async def main(args=None):
     keywords = args.keywords or DEFAULT_KEYWORDS
     sources = resolve_sources(args.sources or "arxiv")
 
-    logger.info(f"--> Fuentes: {', '.join(sources)} | keywords: {keywords}")
     status = {}
+    run_start = time.time()
+    ui.step(1, "BÚSQUEDA (el LLM aún no trabaja)")
     papers = collect_papers(sources, keywords, args.max_results or NO_LIMIT, status=status)
-
-    logger.info(
-        f"\n✓ Search completed. Total publications found: {len(papers)}\n"
-    )
 
     name = args.name or " ".join(keywords)
     run_dir = resultados.make_run_dir(output_dir, name)
@@ -1811,6 +1908,7 @@ async def main(args=None):
         "date": datetime.now().strftime("%Y-%m-%d"),
         "keywords": keywords,
         "sources": sources,
+        "queries": {source: describe_query(source, keywords) for source in sources},
         "max_results": args.max_results or "sin límite",
         "status": status,
         "context_file": (os.path.relpath(args.context_file, BASE_DIR)
@@ -1830,9 +1928,15 @@ async def main(args=None):
                     reason=f"Descartado sin LLM: ni título ni abstract mencionan {terms}",
                 )
     pending = [(p, r) for p, r in zip(papers, records) if not r["filtered"]]
-    logger.info(f"--> {len(pending)} artículos para el LLM, "
-                f"{len(records) - len(pending)} descartados por el filtro previo")
     resultados.save_run(run_dir, info, records)
+    ui.step(2, "FILTRO PREVIO (sin LLM)")
+    ui.line(f"        {len(records)} artículos sin repetidos")
+    if args.require:
+        ui.line(f"        términos: {', '.join(args.require)}")
+        ui.line(f"        {len(records) - len(pending)} descartados, "
+                f"{len(pending)} pasan al LLM")
+    else:
+        ui.line("        sin filtro: todos pasan al LLM")
 
     semaphore = asyncio.Semaphore(4)
     start_time = time.time()
@@ -1848,45 +1952,96 @@ async def main(args=None):
         for paper, record in pending
     ]
 
+    total = len(pending)
+    ui.step(3, f"EVALUACIÓN CON EL LLM ({total} artículos; solo se listan los relevantes)")
+    ui.status(f"        0/{total}  esperando las primeras respuestas...")
+
     # Se guarda según van llegando, para no perder evaluaciones si se interrumpe.
+    yes = no = failed = 0
     for done, task in enumerate(asyncio.as_completed(tasks), start=1):
-        await task
+        record = await task
+        verdict = {True: "RELEVANTE", False: "rechazado", None: "SIN EVALUAR"}[
+            record["relevant"]]
+        # El log guarda una línea por artículo, con el motivo.
+        logger.info(f"[{done}/{total}] {verdict} | {record['id']} | {record['title']} "
+                    f"| {' '.join(record['reason'].split())}")
+        if record["relevant"] is True:
+            yes += 1
+            ui.line(f"  + [{done}/{total}] {record['title'][:75]}  "
+                    f"[{resultados.source_label(record['source'])}]", log=False)
+        elif record["relevant"] is False:
+            no += 1
+        else:
+            failed += 1
+            if failed == 1:
+                ui.line("  AVISO: un artículo no se pudo evaluar. ¿Está LM Studio en "
+                        f"marcha con el modelo cargado? {short_error(record['reason'])}")
+        left = (time.time() - start_time) / done * (total - done) / 60
+        ui.status(f"        {done}/{total} ({done * 100 // total} %) · relevantes {yes} "
+                  f"· rechazados {no}"
+                  + (f" · sin evaluar {failed}" if failed else "")
+                  + f" · quedan ~{left:.0f} min")
         if done % 10 == 0:
             resultados.save_run(run_dir, info, records)
-            logger.info(f"--> Progreso: {done}/{len(tasks)} evaluados")
 
-    summary = resultados.save_run(run_dir, info, records)
-    logger.info(f"\n{summary}")
-    logger.info(f"Resultados en: {run_dir}")
+    resultados.save_run(run_dir, info, records)
+    if total:
+        ui.line(f"        {total} evaluados en {duration(time.time() - start_time)}: "
+                f"{yes} relevantes, {no} rechazados, {failed} sin evaluar")
+
+    ui.step(4, "RESULTADOS")
+    ui.line(f"        {'':<16}encontrados  relevantes  rechazados  sin evaluar")
+    for source, s in resultados.source_stats(records, sources).items():
+        ui.line(f"        {resultados.source_label(source):<16}{s['encontrados']:>11}"
+                f"{s['relevantes']:>12}{s['rechazados']:>12}{s['sin_evaluar']:>13}")
+    ui.line(f"        Relevantes sin repetidos: {yes}")
+    ui.line(f"        {os.path.join(run_dir, 'resultados.csv')}")
+    ui.line(f"        {os.path.join(run_dir, 'resumen.md')}")
 
     if args.zotero:
+        ui.line()
+        ui.line(f"[{datetime.now():%H:%M:%S}] Enviando a Zotero (debe estar abierto)...")
         try:
             zotero_local.export_run(run_dir)
         except zotero_local.ZoteroError as e:
             logger.error(f"[zotero] {e}")
-            logger.error(f"[zotero] Para reintentarlo: python zotero_local.py \"{run_dir}\"")
+            ui.line(f"        No se pudo enviar a Zotero: {short_error(e)}")
+            ui.line(f"        Para reintentarlo: python zotero_local.py \"{run_dir}\"")
 
-    total_time = time.time() - start_time
-    minutes, seconds = divmod(total_time, 60)
-    logger.info("\nTotal evaluation and processing time:")
-    logger.info(f"{int(minutes)} min {seconds:.2f} s")
+    ui.line()
+    ui.line(f"[{datetime.now():%H:%M:%S}] TERMINADO. Tiempo total: "
+            f"{duration(time.time() - run_start)}")
 
 
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "--rechunk":
         # python protoV3.py --rechunk [directorio]  -> re-chunkea sin LLM ni descargas
+        setup_logging(os.path.join(BASE_DIR, LOG_NAME), verbose=True)
         rechunk_existing(sys.argv[2] if len(sys.argv) > 2 else output_dir)
     else:
         cli_args = apply_config(parse_args())
-        print(f"Búsqueda: {cli_args.name or 'sin nombre'}")
-        print(f"  Palabras clave: {', '.join(cli_args.keywords or DEFAULT_KEYWORDS)}")
-        print(f"  Contexto: {cli_args.context_file or cli_args.context or 'el del código'}")
-        print(f"  Filtro previo: {', '.join(cli_args.require or []) or 'ninguno'}")
-        print(f"  Máximo por fuente: {cli_args.max_results or 'sin límite'}")
-        print(f"  Zotero: {'sí' if cli_args.zotero else 'no'}")
-        print(f"  Resultados en: {output_dir}")
+        log_path = os.path.join(BASE_DIR, LOG_NAME)
+        setup_logging(log_path, verbose=cli_args.verbose)
+        logger.info("=" * 30 + " NUEVA EJECUCIÓN " + "=" * 30)
+        ui.line(f"Búsqueda: {cli_args.name or 'sin nombre'}")
+        ui.line(f"  Palabras clave: {', '.join(cli_args.keywords or DEFAULT_KEYWORDS)}")
+        ui.line(f"  Contexto: {cli_args.context_file or cli_args.context or 'el del código'}")
+        ui.line(f"  Filtro previo: {', '.join(cli_args.require or []) or 'ninguno'}")
+        ui.line(f"  Máximo por fuente: {cli_args.max_results or 'sin límite'}")
+        ui.line(f"  Zotero: {'sí' if cli_args.zotero else 'no'}")
+        ui.line(f"  Resultados en: {output_dir}")
+        ui.line(f"  Detalle (log): {log_path}   Parar: Ctrl+C")
         if not cli_args.sources and sys.stdin.isatty():
             # El menú va antes de asyncio.run para que Ctrl+C lo cancele.
             load_env()
             cli_args.sources = ",".join(choose_sources())
-        asyncio.run(main(cli_args))
+        # Un solo Ctrl+C detiene también la fase de búsqueda (que no es asíncrona).
+        def stop(_signum, _frame):
+            raise KeyboardInterrupt
+
+        signal.signal(signal.SIGINT, stop)
+        try:
+            asyncio.run(main(cli_args))
+        except KeyboardInterrupt:
+            ui.line("\nInterrumpido. Lo evaluado hasta ahora queda en arxiv_output1\\busquedas.")
+            raise SystemExit(130)

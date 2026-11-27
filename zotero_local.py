@@ -299,6 +299,7 @@ def export_run(run_dir, client=None):
         else:
             new.append((record, targets))
 
+    logger.info(f"[zotero] {len(new)} artículos nuevos y {len(existing)} que ya estaban...")
     keys = client.create("items", [build_item(r, t) for r, t in new]) if new else []
     counts["nuevos"] = len(keys)
     if keys:
@@ -321,12 +322,13 @@ def export_run(run_dir, client=None):
             if not any(c["data"].get("contentType") == "application/pdf" for c in children):
                 to_attach.append((item["key"], record))
 
-    for key, record in to_attach:
-        path = record["pdf_path"]
-        if not path or not os.path.isfile(path):
-            continue
+    to_attach = [(k, r) for k, r in to_attach
+                 if r["pdf_path"] and os.path.isfile(r["pdf_path"])]
+    for number, (key, record) in enumerate(to_attach, start=1):
+        if number == 1 or number % 20 == 0:
+            logger.info(f"[zotero] Adjuntando PDF {number}/{len(to_attach)}...")
         try:
-            client.attach_pdf(key, path)
+            client.attach_pdf(key, record["pdf_path"])
             counts["pdf"] += 1
         except (ZoteroError, OSError) as e:
             logger.warning(f"[zotero] No se pudo adjuntar el PDF de {record['id']}: {e}")
