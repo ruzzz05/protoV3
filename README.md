@@ -2,7 +2,7 @@
 
 `protoV3.py` busca artículos en arXiv, Science Direct, IEEE Xplore y Springer Nature, usa un LLM local (LM Studio) para decidir cuáles son relevantes para un tema, los organiza por fuente (y opcionalmente en Zotero), descarga el PDF disponible y, en arXiv, el código LaTeX, que trocea en chunks semánticos listos para RAG (`chunks_v3.json`).
 
-Es un módulo independiente: no necesita protoRag. Su salida (`arxiv_output1/`) es la entrada de [protoRag](https://github.com/ruzzz05/protoRag).
+Es un módulo independiente: no necesita protoRag. Su salida (`outputs/`) es la entrada de [protoRag](https://github.com/ruzzz05/protoRag).
 
 ## Requisitos
 
@@ -50,7 +50,7 @@ No hace falta nada más: lee los parámetros de [`busqueda.json`](busqueda.json)
 
 Lo que se escriba en consola tiene prioridad sobre el fichero. `--no-zotero` y `--no-require` desactivan esas opciones, y `--config otro.json` usa otro fichero.
 
-Se puede ejecutar desde cualquier carpeta: `.env`, `arxiv_output1/` y la clave de Zotero se buscan en la carpeta del proyecto (la superior si es un submódulo; si no, la del script).
+Se puede ejecutar desde cualquier carpeta: `.env`, `outputs/` y la clave de Zotero se buscan en la carpeta del proyecto (la superior si es un submódulo; si no, la del script).
 
 Con argumentos:
 
@@ -59,8 +59,9 @@ python protoV3.py --sources all --require "mixture of expert" "MoE" --zotero
 python protoV3.py --sources all --keywords "fine-tuning" "large language models" "mixture of experts" --context-file contextos/moe-peft.txt
 python protoV3.py --sources arxiv,ieee --keywords "mixture of experts" --max-results 50
 python protoV3.py --sources all --keywords "mixture of experts" --name "MoE" --zotero
-python zotero_local.py arxiv_output1\busquedas\<carpeta>  # enviar a Zotero una búsqueda ya hecha
-python protoV3.py --rechunk [directorio]           # regenera chunks_v3.json sin LLM ni descargas (por defecto ./arxiv_output1)
+python zotero_local.py outputs\busquedas\<carpeta>  # enviar a Zotero una búsqueda ya hecha
+python pdfs.py outputs\busquedas\<carpeta> --zotero # buscar los PDF que falten
+python protoV3.py --rechunk [directorio]           # regenera chunks_v3.json sin LLM ni descargas (por defecto ./outputs)
 ```
 
 | Argumento | Descripción |
@@ -125,14 +126,14 @@ La consola muestra en qué paso va, a qué hora empezó cada uno y la consulta e
 
 ## Varias sesiones
 
-Una búsqueda grande se puede hacer a trozos: para con `Ctrl+C` y vuelve a ejecutar cuando quieras. El **registro** (`arxiv_output1/registro.sqlite`) recuerda lo hecho y cada dato se guarda en cuanto se obtiene.
+Una búsqueda grande se puede hacer a trozos: para con `Ctrl+C` y vuelve a ejecutar cuando quieras. El **registro** (`outputs/registro.sqlite`) recuerda lo hecho y cada dato se guarda en cuanto se obtiene.
 
 | Trabajo | En la siguiente ejecución |
 |---|---|
 | Abstracts de Science Direct | No se vuelven a pedir |
 | Evaluación del LLM | No se repite si el criterio de relevancia y el modelo son los mismos |
 | Artículos "sin evaluar" | Se reintentan |
-| PDF y LaTeX | No se repiten; si faltan los de un relevante ya revisado, se descargan sin usar el LLM |
+| PDF y LaTeX | No se repiten; si faltan los de un relevante ya revisado, se descargan sin usar el LLM. Los PDF que sigan faltando se vuelven a buscar |
 | Zotero | No duplica artículos |
 
 - La búsqueda en sí (las consultas a cada fuente) se repite siempre, para ver artículos nuevos. Es rápida salvo la primera vez en Science Direct.
@@ -140,25 +141,26 @@ Una búsqueda grande se puede hacer a trozos: para con `Ctrl+C` y vuelve a ejecu
 - Si cambias el texto del contexto (no solo espacios o saltos de línea) o el modelo, se vuelve a evaluar. `--reevaluar` lo fuerza.
 - Al arrancar se recuperan los abstracts y veredictos de las búsquedas ya guardadas en `busquedas/`. Las hechas antes de existir el registro solo aportan veredictos si el fichero de contexto no se ha modificado después.
 - En `resultados.csv`, la columna `revisado_antes` indica la fecha del veredicto reutilizado.
-- Borrar `arxiv_output1/` borra también el registro.
+- Borrar `outputs/` borra también el registro.
 
 ## Salida
 
 ```
-arxiv_output1/
+outputs/
 ├── arxiv/<id>/            metadata.json, document.pdf, source.tar.gz, chunks_v3.json
-├── springer/<id>/         metadata.json y, si es abierto, document.pdf
+├── springer/<id>/         metadata.json y, si se consigue, document.pdf
 ├── sciencedirect/<id>/
 ├── ieee/<id>/
 ├── registro.sqlite        artículos ya revisados (ver Varias sesiones)
 └── busquedas/<fecha_hora>_<nombre>/
     ├── resultados.csv     todos los encontrados, también los rechazados
     ├── resultados.json    los mismos datos completos
-    └── resumen.md         totales por fuente y por año
+    ├── resumen.md         totales por fuente y por año
+    └── pdf_pendientes.md  relevantes sin PDF (solo si falta alguno)
 ```
 
 - Solo los artículos **relevantes** tienen carpeta. Los rechazados quedan en `resultados.csv` con el motivo del LLM.
-- `resultados.csv` (separado por `;`, se abre en Excel): fuente, también en, id, título, autores, año, DOI, URL, relevante (`si`, `no`, `sin evaluar`), motivo, PDF y carpeta.
+- `resultados.csv` (separado por `;`, se abre en Excel): fuente, también en, id, título, autores, año, DOI, URL, relevante (`si`, `no`, `sin evaluar`), motivo, PDF, origen del PDF y carpeta.
 - Un artículo encontrado en varias fuentes (mismo DOI o título) se evalúa una vez: se guarda en la carpeta de la primera y se anotan las demás en `tambien_en`. El título se compara sin mayúsculas, espacios ni puntuación; `&` y `and` no se igualan. Los repetidos dentro de una misma fuente también se unen, pero no se cuentan.
 - "Sin evaluar" significa que el LLM falló (por ejemplo, LM Studio apagado).
 - `no (filtro)` son los descartados por `--require` sin pasar por el LLM. No se envían a Zotero.
@@ -167,7 +169,24 @@ arxiv_output1/
 - Springer y Science Direct buscan en el texto completo y devuelven mucho ruido: conviene usar `--require`. Referencia: en la búsqueda del tema MoE, solo 7 y 8 de los primeros 50 mencionaban MoE en título o abstract.
 - Los artículos que no son de arXiv usan el id `<fuente>_<doi>`.
 
-Solo arXiv publica el código LaTeX, así que solo arXiv genera chunks. De las demás fuentes se guardan metadatos y abstract, y el PDF solo si la fuente da una URL de acceso abierto.
+Solo arXiv publica el código LaTeX, así que solo arXiv genera chunks. De las demás fuentes se guardan metadatos, abstract y, si se consigue, el PDF.
+
+## PDF
+
+Solo se guarda un fichero si es de verdad un PDF (empieza por `%PDF`). Tras la evaluación, `pdfs.py` busca el de cada relevante que no lo tenga, en este orden:
+
+| Vía | Cuándo funciona | `origen_pdf` |
+|---|---|---|
+| Carpeta del artículo | Ya hay un `document.pdf`, por ejemplo puesto a mano | `manual` |
+| [API de Elsevier](https://dev.elsevier.com) | DOI `10.1016/…` con derecho a PDF (acceso abierto o suscripción). Si solo entrega la primera página, se descarta | `Elsevier API` |
+| [PMC, datos abiertos](https://pmc-oa-opendata.s3.amazonaws.com) | Artículo de acceso abierto depositado en PMC | `PMC (acceso abierto)` |
+| arXiv | Preprint con el mismo título (o muy parecido) y algún autor en común | `preprint arXiv` |
+| Repositorios que indique [OpenAlex](https://openalex.org) | Copia en arXiv o Research Square | `preprint …` |
+
+- No se descarga de las webs de las editoriales ni se saltan comprobaciones anti-bots.
+- Un **preprint puede diferir de la versión publicada**: se marca en `origen_pdf`, en `metadata.json` y en el nombre del adjunto en Zotero.
+- Los que queden sin PDF se listan en `pdf_pendientes.md` con su enlace y su carpeta. Descarga cada uno con tu acceso, guárdalo como `document.pdf` en esa carpeta y ejecuta `python pdfs.py <carpeta de la búsqueda> --zotero`.
+- Elsevier limita su contenido a investigación no comercial y no permite compartirlo ([condiciones](https://www.elsevier.com/about/policies-and-standards/text-and-data-mining/license)).
 
 ## Zotero
 
@@ -185,7 +204,7 @@ protoV3
     └── Rechazados
 ```
 
-Cada artículo lleva etiquetas (`protoV3`, `protoV3:relevante` o `protoV3:rechazado`, `fuente:<fuente>`), una nota con el motivo del LLM y su PDF si se descargó. Si un artículo ya está en la biblioteca no se duplica: se añade a las colecciones nuevas. Los artículos sin evaluar no se envían. Si Zotero está cerrado, la búsqueda se guarda igual y puedes enviarla después con `python zotero_local.py <carpeta>`.
+Cada artículo lleva etiquetas (`protoV3`, `protoV3:relevante` o `protoV3:rechazado`, `fuente:<fuente>`), una nota con el motivo del LLM y su PDF si se consiguió. Solo se adjuntan PDF válidos; si el adjunto que ya había no lo es, se sustituye. Si un artículo ya está en la biblioteca no se duplica: se añade a las colecciones nuevas. Los artículos sin evaluar no se envían. Si Zotero está cerrado, la búsqueda se guarda igual y puedes enviarla después con `python zotero_local.py <carpeta>`.
 
 ## Claves de API
 
@@ -223,6 +242,7 @@ Usan respuestas simuladas: no necesitan red, claves, LM Studio ni Zotero.
 | `resultados.py` | Registro por artículo, `resultados.csv`/`.json` y `resumen.md` |
 | `zotero_local.py` | Envío a Zotero por su API local |
 | `registro.py` | Registro SQLite de artículos ya revisados |
+| `pdfs.py` | Busca por vías permitidas los PDF que falten |
 
 ## Configuración
 

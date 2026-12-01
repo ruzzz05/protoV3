@@ -129,6 +129,8 @@ class Sessions(unittest.TestCase):
              mock.patch.object(m, "load_env", lambda: None), \
              mock.patch.object(m, "download_pdf", fake_download), \
              mock.patch.object(m, "download_tar", fake_download), \
+             mock.patch.object(m.pdfs, "http_get",
+                               lambda url, headers=None: (404, {}, b"", url)), \
              mock.patch.object(sys, "argv", argv), \
              mock.patch.dict(m.SEARCHERS, {"springer": lambda k, n: papers}):
             asyncio.run(m.main())

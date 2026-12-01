@@ -4,7 +4,7 @@
 
 # Entorno, salida y caché
 .venv/
-arxiv_output1/
+outputs/
 __pycache__/
 *.pyc
 *.log

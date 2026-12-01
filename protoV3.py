@@ -27,6 +27,7 @@ from pydantic_ai import Agent
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.openai import OpenAIProvider
 
+import pdfs
 import registro
 import resultados
 import zotero_local
@@ -122,7 +123,7 @@ def short_error(error):
 # Rutas: no dependen de la carpeta desde la que se ejecute.
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 BASE_DIR = resultados.project_dir()
-output_dir = os.path.join(BASE_DIR, "arxiv_output1")
+output_dir = os.path.join(BASE_DIR, "outputs")
 # Parámetros de la búsqueda (editar este fichero en vez de escribirlos en consola)
 CONFIG_FILE = os.path.join(SCRIPT_DIR, "busqueda.json")
 CONFIG_KEYS = {
@@ -1069,13 +1070,22 @@ def _download_pdf_sync(paper, target_dir):
     os.makedirs(paper_folder, exist_ok=True)
 
     pdf_path = os.path.join(paper_folder, "document.pdf")
-    if not os.path.exists(pdf_path):
+    if not pdfs.is_pdf(pdf_path):
+        part = pdf_path + ".part"
         try:
-            urllib.request.urlretrieve(paper.pdf_url, pdf_path)
-            logger.debug(f"[{paper_id}] PDF descargado")
+            urllib.request.urlretrieve(paper.pdf_url, part)
         except Exception as e:
             logger.error(f"  └─ [{paper_id}] Error downloading PDF: {e}")
+            if os.path.exists(part):
+                os.remove(part)
             return None
+        # Algunas webs responden con una página (p. ej. anti-bots) en vez del PDF.
+        if not pdfs.is_pdf(part):
+            os.remove(part)
+            logger.warning(f"  └─ [{paper_id}] La respuesta no es un PDF; no se guarda")
+            return None
+        os.replace(part, pdf_path)
+        logger.debug(f"[{paper_id}] PDF descargado")
     return pdf_path
 
 
@@ -2070,6 +2080,18 @@ async def run_search(args, registry):
     if total:
         ui.line(f"        {total} evaluados en {duration(time.time() - start_time)}: "
                 f"{yes} relevantes, {no} rechazados, {failed} sin evaluar")
+
+    without_pdf = sum(1 for r in records
+                      if r["relevant"] is True and not pdfs.is_pdf(r["pdf_path"]))
+    if without_pdf:
+        ui.line(f"        buscando el PDF de {without_pdf} relevantes por otras vías...")
+        counts = pdfs.complete(records, run_dir, output_dir, status=ui.status)
+        for record in records:
+            if record["relevant"] is True and record["uid"]:
+                registry.save_files(record["uid"], record["folder"], record["pdf_path"])
+        resultados.save_run(run_dir, info, records)
+        ui.line(f"        {counts['obtenidos']} PDF más; {counts['sin_pdf']} sin PDF"
+                + (f" (ver {pdfs.PENDING_FILE})" if counts["sin_pdf"] else ""))
 
     ui.step(4, "RESULTADOS")
     ui.line(f"        {'':<16}encontrados  relevantes  rechazados  sin evaluar")

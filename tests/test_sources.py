@@ -13,7 +13,7 @@ from unittest import mock
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 
-# protoV3 crea ./arxiv_output1 y un log al importarse: hacerlo en una carpeta temporal.
+# protoV3 crea ./outputs y un log al importarse: hacerlo en una carpeta temporal.
 _TMP = tempfile.mkdtemp(prefix="protoV3_tests_")
 _PREV_CWD = os.getcwd()
 os.chdir(_TMP)

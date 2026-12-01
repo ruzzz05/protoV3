@@ -75,6 +75,9 @@ class OtherFiles(unittest.TestCase):
 
 
 class Paths(unittest.TestCase):
+    def test_output_folder_is_called_outputs(self):
+        self.assertEqual(os.path.basename(m.output_dir), "outputs")
+
     def test_paths_do_not_depend_on_current_folder(self):
         for path in (m.output_dir, m.CONFIG_FILE, m.zotero_local.KEY_FILE):
             self.assertTrue(os.path.isabs(path), path)

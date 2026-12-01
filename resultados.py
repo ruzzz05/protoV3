@@ -20,12 +20,12 @@ SOURCE_LABELS = {
 
 CSV_COLUMNS = [
     "fuente", "tambien_en", "id", "titulo", "autores", "año", "doi", "url",
-    "relevante", "motivo", "pdf", "carpeta", "revisado_antes",
+    "relevante", "motivo", "pdf", "origen_pdf", "carpeta", "revisado_antes",
 ]
 
 
 def project_dir():
-    """Carpeta de .env, arxiv_output1 y la clave de Zotero.
+    """Carpeta de .env, outputs y la clave de Zotero.
 
     Dentro de un proyecto con submódulos (la carpeta superior tiene .gitmodules)
     es esa carpeta superior; si no, la carpeta de estos scripts. Así da igual
@@ -64,6 +64,7 @@ def new_record(paper):
         "uid": None,         # identificador en el registro
         "reason": "",
         "pdf_path": None,
+        "pdf_origin": None,  # vía por la que se consiguió, si no fue la propia fuente
         "folder": None,
     }
 
@@ -94,6 +95,7 @@ def _csv_row(r):
         "relevante": "no (filtro)" if r.get("filtered") else _relevance_text(r["relevant"]),
         "motivo": r["reason"],
         "pdf": "si" if r["pdf_path"] else "no",
+        "origen_pdf": r.get("pdf_origin") or "",
         "carpeta": r["folder"] or "",
         "revisado_antes": r.get("reviewed") or "",
     }

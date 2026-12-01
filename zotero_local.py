@@ -5,12 +5,14 @@ aplicaciones de este equipo se comuniquen con Zotero". La primera vez Zotero
 pide permiso en un diálogo: hay que elegir "Permitir siempre" (Always Allow).
 
 Uso directo (para una búsqueda ya hecha):
-    python zotero_local.py arxiv_output1/busquedas/<carpeta>
+    python zotero_local.py outputs/busquedas/<carpeta>
 
 Estructura en Zotero:
     protoV3 / <fecha> <nombre> / arXiv, Springer, ... y Rechazados
 
 Un artículo que ya está en la biblioteca no se duplica: se añade a las colecciones.
+Solo se adjuntan ficheros que sean PDF. Si el adjunto que ya había no lo es (por
+ejemplo, una página web guardada como PDF), se sustituye su contenido.
 Documentación: https://www.zotero.org/support/dev/web_api/v3/local_api
 """
 import hashlib
@@ -24,6 +26,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+import pdfs
 import resultados
 
 logger = logging.getLogger(__name__)
@@ -160,17 +163,35 @@ class ZoteroClient:
             {"Content-Type": "application/json", "If-Unmodified-Since-Version": str(version)},
             json.dumps(changes).encode("utf-8"), expected=(200, 204))
 
-    def attach_pdf(self, parent_key, path):
-        """Adjunta un PDF como archivo guardado en Zotero (subida en tres pasos)."""
+    def attach_pdf(self, parent_key, path, title="PDF"):
+        """Adjunta un PDF como archivo guardado en Zotero."""
+        [key] = self.create("items", [{
+            "itemType": "attachment", "parentItem": parent_key,
+            "linkMode": "imported_file", "title": title,
+            "filename": os.path.basename(path),
+            "contentType": "application/pdf", "tags": [], "relations": {},
+        }])
+        self.upload_file(key, path)
+        return key
+
+    def stored_file(self, key):
+        """Ruta local del fichero de un adjunto, o None si Zotero no la da."""
+        status, _, body = self._send("GET", f"{LIBRARY}/items/{key}/file/view/url")
+        url = body.decode("utf-8", "replace").strip()
+        if status != 200 or not url.startswith("file:"):
+            return None
+        return urllib.request.url2pathname(urllib.parse.urlsplit(url).path)
+
+    def upload_file(self, key, path, replaces_md5=None):
+        """Sube el fichero de un adjunto. Con replaces_md5 sustituye el que ya haya."""
         with open(path, "rb") as f:
             content = f.read()
         filename = os.path.basename(path)
-        [key] = self.create("items", [{
-            "itemType": "attachment", "parentItem": parent_key,
-            "linkMode": "imported_file", "title": "PDF", "filename": filename,
-            "contentType": "application/pdf", "tags": [], "relations": {},
-        }])
-        form = {"Content-Type": "application/x-www-form-urlencoded", "If-None-Match": "*"}
+        form = {"Content-Type": "application/x-www-form-urlencoded"}
+        if replaces_md5:
+            form["If-Match"] = replaces_md5
+        else:
+            form["If-None-Match"] = "*"
         upload = json.loads(self._write(
             "POST", f"{LIBRARY}/items/{key}/file", form,
             urllib.parse.urlencode({
@@ -178,7 +199,7 @@ class ZoteroClient:
                 "filesize": len(content), "mtime": int(os.path.getmtime(path) * 1000),
             }).encode("ascii")))
         if upload.get("exists"):
-            return key
+            return
         body = upload.get("prefix", "").encode() + content + upload.get("suffix", "").encode()
         status, _, _ = self._send(
             "POST", upload["url"], {"Content-Type": upload["contentType"]}, body, timeout=300)
@@ -187,7 +208,6 @@ class ZoteroClient:
         self._write("POST", f"{LIBRARY}/items/{key}/file", form,
                     urllib.parse.urlencode({"upload": upload["uploadKey"]}).encode("ascii"),
                     expected=(200, 204))
-        return key
 
 
 # ---------------------------------------------------------------- conversión
@@ -216,6 +236,25 @@ def _tags(record):
     state = "relevante" if record["relevant"] else "rechazado"
     names = ["protoV3", f"protoV3:{state}"] + [f"fuente:{s}" for s in record["found_in"]]
     return [{"tag": n} for n in names]
+
+
+def _pdf_title(record):
+    origin = record.get("pdf_origin") or ""
+    return f"PDF ({origin})" if origin.startswith("preprint") else "PDF"
+
+
+def _broken_attachment(client, children):
+    """Mira los adjuntos PDF de un artículo. Devuelve (hay_uno_correcto, el_roto)."""
+    broken = None
+    for child in children:
+        if child["data"].get("contentType") != "application/pdf":
+            continue
+        path = client.stored_file(child["key"])
+        # Sin fichero local no se puede saber (p. ej. sin sincronizar): no se toca.
+        if not path or not os.path.isfile(path) or pdfs.is_pdf(path):
+            return True, None
+        broken = child
+    return False, broken
 
 
 def build_item(record, collections):
@@ -306,6 +345,7 @@ def export_run(run_dir, client=None):
         client.create("items", [build_note(k, r, search_name)
                                 for k, (r, _) in zip(keys, new)])
     to_attach = [(k, r) for k, (r, _) in zip(keys, new)]
+    to_replace = []
 
     for record, targets, item in existing:
         data = item["data"]
@@ -317,21 +357,36 @@ def export_run(run_dir, client=None):
             client.update_item(item["key"], item["version"],
                                {"collections": collections, "tags": list(tags.values())})
         counts["ya_estaban"] += 1
-        if record["pdf_path"]:
+        if pdfs.is_pdf(record["pdf_path"]):
             children = client.get_json(f"{LIBRARY}/items/{item['key']}/children")
-            if not any(c["data"].get("contentType") == "application/pdf" for c in children):
+            has_pdf, broken = _broken_attachment(client, children)
+            if broken:
+                to_replace.append((broken, record))
+            elif not has_pdf:
                 to_attach.append((item["key"], record))
 
-    to_attach = [(k, r) for k, r in to_attach
-                 if r["pdf_path"] and os.path.isfile(r["pdf_path"])]
+    to_attach = [(k, r) for k, r in to_attach if pdfs.is_pdf(r["pdf_path"])]
     for number, (key, record) in enumerate(to_attach, start=1):
         if number == 1 or number % 20 == 0:
             logger.info(f"[zotero] Adjuntando PDF {number}/{len(to_attach)}...")
         try:
-            client.attach_pdf(key, record["pdf_path"])
+            client.attach_pdf(key, record["pdf_path"], _pdf_title(record))
             counts["pdf"] += 1
         except (ZoteroError, OSError) as e:
             logger.warning(f"[zotero] No se pudo adjuntar el PDF de {record['id']}: {e}")
+
+    for attachment, record in to_replace:
+        try:
+            client.upload_file(attachment["key"], record["pdf_path"],
+                               replaces_md5=attachment["data"].get("md5"))
+            if _pdf_title(record) != "PDF":
+                current = client.get_json(f"{LIBRARY}/items/{attachment['key']}")
+                client.update_item(attachment["key"], current["version"],
+                                   {"title": _pdf_title(record)})
+            counts["pdf"] += 1
+            logger.info(f"[zotero] Sustituido el adjunto no válido de {record['id']}")
+        except (ZoteroError, OSError) as e:
+            logger.warning(f"[zotero] No se pudo sustituir el PDF de {record['id']}: {e}")
 
     logger.info(f"[zotero] Colección «{ROOT_COLLECTION} / {search_name}»: "
                 f"{counts['nuevos']} nuevos, {counts['ya_estaban']} ya estaban, "

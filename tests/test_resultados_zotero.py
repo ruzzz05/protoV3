@@ -4,6 +4,7 @@ import csv
 import importlib
 import json
 import os
+import pathlib
 import sys
 import tempfile
 import unittest
@@ -29,6 +30,11 @@ def paper(source, ident, title, doi=None, pdf=None, year=2025):
     return m.PaperRecord(source, ident, title, summary="Abstract", authors=["Ana Pérez"],
                          categories=["Revista"], published=datetime(year, 3, 1),
                          doi=doi, pdf_url=pdf)
+
+
+def offline(url, headers=None):
+    """Sustituye a pdfs.http_get: las pruebas no salen a la red."""
+    return 404, {}, b"", url
 
 
 class Dedupe(unittest.TestCase):
@@ -75,6 +81,7 @@ class Pipeline(unittest.TestCase):
              mock.patch.object(m, "agent", SimpleNamespace(run=fake_run)), \
              mock.patch.object(m, "load_env", lambda: None), \
              mock.patch.object(sys, "argv", argv), \
+             mock.patch.object(m.pdfs, "http_get", offline), \
              mock.patch.dict(m.SEARCHERS, {
                  "arxiv": lambda k, n: [broken], "springer": lambda k, n: [relevant],
                  "sciencedirect": lambda k, n: [rejected]}):
@@ -157,10 +164,11 @@ class Prefilter(unittest.TestCase):
 class FakeZotero:
     """Imita la parte de la API local que usa zotero_local."""
 
-    def __init__(self, remember=True, items=None):
+    def __init__(self, remember=True, items=None, files=None):
         self.remember = remember
         self.collections = []
         self.items = list(items or [])
+        self.files = files or {}  # clave del adjunto -> ruta local
         self.uploads = []
         self.requests = []
         self.counter = 0
@@ -182,6 +190,11 @@ class FakeZotero:
             return self.reply(200, self.collections)
         if method == "GET" and path.endswith("/items/top"):
             return self.reply(200, [i for i in self.items if not i["data"].get("parentItem")])
+        if method == "GET" and path.endswith("/file/view/url"):
+            key = path.split("/")[-4]
+            if key not in self.files:
+                return self.reply(404)
+            return 200, {}, pathlib.Path(self.files[key]).as_uri().encode()
         if method == "GET" and path.endswith("/children"):
             key = path.split("/")[-2]
             return self.reply(200, [i for i in self.items
