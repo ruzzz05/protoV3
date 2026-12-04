@@ -2,6 +2,7 @@ import asyncio
 from datetime import datetime
 import gzip
 import http.client
+import importlib.util
 import json
 import logging
 import os
@@ -1823,6 +1824,9 @@ def parse_args():
                         help="Sin filtro previo aunque la configuración lo defina")
     parser.add_argument("--verbose", action="store_true",
                         help="Mostrar también en pantalla el detalle del log")
+    parser.add_argument("--no-rag", action="store_true",
+                        help="En protoRag: no generar chunks desde PDF ni rehacer el índice "
+                             "al terminar")
     parser.add_argument("--reevaluar", action="store_true",
                         help="Volver a evaluar con el LLM los artículos ya revisados")
     return parser.parse_args()
@@ -1905,6 +1909,17 @@ async def evaluate_and_download_paper(
                 record["reason"] = f"Error: {e}"
 
     return record
+
+
+def after_search(args):
+    """En protoRag, tras la búsqueda: PDF puestos a mano, chunks desde PDF e índice.
+
+    Lo hace automatico.py, que solo existe en protoRag; en protoV3 suelto no hace nada.
+    """
+    if args.no_rag or importlib.util.find_spec("automatico") is None:
+        return
+    import automatico
+    automatico.run(zotero=args.zotero, show=ui.line)
 
 
 # ==============================================================================
@@ -2148,6 +2163,7 @@ if __name__ == "__main__":
         signal.signal(signal.SIGINT, stop)
         try:
             asyncio.run(main(cli_args))
+            after_search(cli_args)
         except KeyboardInterrupt:
             ui.line("\nInterrumpido. Lo revisado queda en el registro: al volver a "
                     "ejecutar, sigue por donde iba.")

@@ -268,7 +268,21 @@ class Zotero(unittest.TestCase):
         self.assertEqual(fake.uploads, [b"%PDF-1.4 prueba"])
         names = [c["data"]["name"] for c in fake.collections]
         self.assertIn("protoV3", names)
-        self.assertIn("2026-11-27 MoE prueba", names)
+        self.assertIn("MoE prueba", names)
+
+    def test_same_search_on_another_day_reuses_the_folders(self):
+        fake = FakeZotero()
+        client = self.client(fake)
+        zotero_local.export_run(make_run(), client=client)
+        before = len(fake.collections)
+        later = make_run()
+        info, records = resultados.load_run(later)
+        info["date"] = "2026-12-01"
+        resultados.save_run(later, info, records)
+        zotero_local.export_run(later, client=client)
+        self.assertEqual(len(fake.collections), before)
+        self.assertEqual(
+            sum(c["data"]["name"] == "MoE prueba" for c in fake.collections), 1)
 
     def test_second_export_does_not_duplicate(self):
         fake = FakeZotero()

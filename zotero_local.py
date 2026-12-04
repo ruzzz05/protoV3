@@ -8,7 +8,10 @@ Uso directo (para una búsqueda ya hecha):
     python zotero_local.py outputs/busquedas/<carpeta>
 
 Estructura en Zotero:
-    protoV3 / <fecha> <nombre> / arXiv, Springer, ... y Rechazados
+    protoV3 / <nombre> / arXiv, Springer, ... y Rechazados
+
+Las búsquedas con el mismo nombre comparten carpetas, aunque sean de días distintos;
+la fecha queda en la nota de cada artículo.
 
 Un artículo que ya está en la biblioteca no se duplica: se añade a las colecciones.
 Solo se adjuntan ficheros que sean PDF. Si el adjunto que ya había no lo es (por
@@ -315,7 +318,7 @@ def export_run(run_dir, client=None):
         return known[(name, parent)]
 
     search_name = f"{info['date']} {info['name']}"
-    search = collection(search_name, collection(ROOT_COLLECTION))
+    search = collection(info["name"], collection(ROOT_COLLECTION))
 
     library = {}
     for item in client.get_json(f"{LIBRARY}/items/top"):
@@ -388,7 +391,7 @@ def export_run(run_dir, client=None):
         except (ZoteroError, OSError) as e:
             logger.warning(f"[zotero] No se pudo sustituir el PDF de {record['id']}: {e}")
 
-    logger.info(f"[zotero] Colección «{ROOT_COLLECTION} / {search_name}»: "
+    logger.info(f"[zotero] Colección «{ROOT_COLLECTION} / {info['name']}»: "
                 f"{counts['nuevos']} nuevos, {counts['ya_estaban']} ya estaban, "
                 f"{counts['pdf']} PDF adjuntos.")
     return counts

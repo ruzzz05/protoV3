@@ -76,6 +76,7 @@ python protoV3.py --rechunk [directorio]           # regenera chunks_v3.json sin
 | `--no-require` | Desactiva el filtro previo. |
 | `--config` | Usa otro fichero de parámetros en lugar de `busqueda.json`. |
 | `--verbose` | Muestra en pantalla el detalle del log. |
+| `--no-rag` | Solo tiene efecto en la copia de [protoRag](https://github.com/ruzzz05/protoRag): no generar chunks desde PDF ni rehacer el índice al terminar. |
 | `--reevaluar` | Vuelve a evaluar con el LLM los artículos ya revisados (ver [Varias sesiones](#varias-sesiones)). |
 
 ## Menú inicial
@@ -196,13 +197,15 @@ La primera vez Zotero muestra un diálogo de permiso: elige **Permitir siempre**
 
 ```
 protoV3
-└── <fecha> <nombre>
+└── <nombre>
     ├── arXiv
     ├── Science Direct
     ├── IEEE
     ├── Springer
     └── Rechazados
 ```
+
+Las búsquedas con el mismo nombre comparten carpetas, aunque sean de días o fuentes distintos; la fecha queda en la nota de cada artículo.
 
 Cada artículo lleva etiquetas (`protoV3`, `protoV3:relevante` o `protoV3:rechazado`, `fuente:<fuente>`), una nota con el motivo del LLM y su PDF si se consiguió. Solo se adjuntan PDF válidos; si el adjunto que ya había no lo es, se sustituye. Si un artículo ya está en la biblioteca no se duplica: se añade a las colecciones nuevas. Los artículos sin evaluar no se envían. Si Zotero está cerrado, la búsqueda se guarda igual y puedes enviarla después con `python zotero_local.py <carpeta>`.
 
