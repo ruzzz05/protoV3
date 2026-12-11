@@ -993,8 +993,10 @@ def _assemble_latex(files: Dict[str, str]) -> str:
     files = {k: v for k, v in files.items() if not k.lower().endswith(".bbl")}
     mains = [k for k, v in files.items() if "\\begin{document}" in v]
     if mains:
-        main = max(mains, key=lambda k: len(files[k]))
-        return _inject_bbl(_expand_inputs(files, main), bbl_files)
+        # El que más contenido tiene ya expandidos sus \input: así una plantilla de la
+        # revista incluida en el código no gana al fichero principal, que suele ser corto.
+        expanded = {k: _expand_inputs(files, k) for k in mains}
+        return _inject_bbl(max(expanded.values(), key=len), bbl_files)
     return _inject_bbl("\n\n".join(files[k] for k in sorted(files)), bbl_files)
 
 

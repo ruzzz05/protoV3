@@ -315,5 +315,18 @@ class EnvFile(unittest.TestCase):
                 self.assertEqual(os.environ["SPRINGER_API_KEY"], "keep")
 
 
+class MainTexFile(unittest.TestCase):
+    def test_a_longer_template_does_not_replace_the_article(self):
+        files = {
+            "0_main.tex": "\\begin{document}\n\\input{body}\n\\end{document}",
+            "body.tex": "The real article. " * 100,
+            "conference_template.tex": ("\\begin{document}\n" + "Template text. " * 40
+                                        + "\n\\end{document}"),
+        }
+        latex = m._assemble_latex(files)
+        self.assertIn("The real article.", latex)
+        self.assertNotIn("Template text.", latex)
+
+
 if __name__ == "__main__":
     unittest.main()
